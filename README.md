@@ -9,7 +9,7 @@ You must provide your own XISO or extracted ISO to recompile the game.
 
 **It must be the "Online Enabled" version of the game**
 
-## What it adds
+## What this adds
 
 - Drawing on the graphics card, at up to 3840x2160
 - Widescreen, including 21:9
