@@ -1,0 +1,116 @@
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -31,7 +31,9 @@
+  *
+  * Knobs: RECOMP_PRESENT_VSYNC=0 presents without waiting for the display;
+  * RECOMP_WINDOW_SCALE=<n> sizes the window (default 2);
+- * RECOMP_FULLSCREEN=1 starts in borderless desktop fullscreen.
++ * RECOMP_FULLSCREEN=1 starts in borderless desktop fullscreen;
++ * RECOMP_WINDOW_SMOOTH=1 smooths the picture when it is scaled. A project can
++ * change the last three while running with xbox_HostWindowConfigure().
+  */
+ #if !defined(_WIN32)
+ 
+@@ -324,6 +326,20 @@
+     _exit(0);
+ }
+ 
++/* What xbox_HostWindowConfigure asked for, -1 for no change. Written on any
++ * thread, taken by the window's loop. */
++static int s_want_scale = -1, s_want_full = -1, s_want_smooth = -1;
++
++void xbox_HostWindowConfigure(int scale, int fullscreen, int smooth)
++{
++    if (scale >= 1 && scale <= 8)
++        __atomic_store_n(&s_want_scale, scale, __ATOMIC_RELEASE);
++    if (fullscreen >= 0)
++        __atomic_store_n(&s_want_full, fullscreen != 0, __ATOMIC_RELEASE);
++    if (smooth >= 0)
++        __atomic_store_n(&s_want_smooth, smooth != 0, __ATOMIC_RELEASE);
++}
++
+ int xbox_HostWindowMain(int (*guest_main)(void))
+ {
+     SDL_Window *win;
+@@ -332,7 +348,7 @@
+     uint32_t tex_bpp = 0;
+     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
+     const char *e;
+-    int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
++    int vsync, scale, smooth, quit = 0, guest_done = 0, dirty = 1;
+ 
+     /* Ctrl-C and SIGTERM keep their default meaning; SDL would turn them
+      * into an SDL_QUIT that a headless run never reads. Set before the
+@@ -347,6 +363,8 @@
+     scale = e ? atoi(e) : 2;
+     if (scale < 1 || scale > 8)
+         scale = 2;
++
++    smooth = env_on("RECOMP_WINDOW_SMOOTH");
+ 
+     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+     if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
+@@ -435,6 +453,27 @@
+             } while (SDL_PollEvent(&ev));
+         }
+ 
++        {
++            int w_full = __atomic_exchange_n(&s_want_full, -1, __ATOMIC_ACQ_REL);
++            int w_scale = __atomic_exchange_n(&s_want_scale, -1, __ATOMIC_ACQ_REL);
++            int w_smooth = __atomic_exchange_n(&s_want_smooth, -1, __ATOMIC_ACQ_REL);
++
++            if (w_full >= 0)
++                SDL_SetWindowFullscreen(win, w_full ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
++            if (w_scale > 0) {
++                SDL_SetWindowSize(win, (int)FB_W * w_scale, (int)FB_H * w_scale);
++                SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
++            }
++            if (w_smooth >= 0) {
++                smooth = w_smooth;
++                if (tex)
++                    SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear
++                                                        : SDL_ScaleModeNearest);
++            }
++            if (w_full >= 0 || w_scale > 0 || w_smooth >= 0)
++                dirty = 1;
++        }
++
+         pthread_mutex_lock(&s_lock);
+         seq = s_ready_seq;
+         if (seq != shown_seq) {
+@@ -465,6 +504,9 @@
+                                         SDL_TEXTUREACCESS_STREAMING,
+                                         (int)FB_W, (int)FB_H);
+                 tex_bpp = bpp;
++                if (tex)
++                    SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear
++                                                        : SDL_ScaleModeNearest);
+             }
+             if (tex)
+                 SDL_UpdateTexture(tex, NULL, px, (int)pitch);
+diff --git a/src/video/video_player.h b/src/video/video_player.h
+--- a/src/video/video_player.h
++++ b/src/video/video_player.h
+@@ -76,6 +76,10 @@
+  * or the window is closed (the process exits). Otherwise, or headless, it
+  * just calls guest_main. */
+ int  xbox_HostWindowMain(int (*guest_main)(void));
++
++/* POSIX hosts: change the open window from any thread. scale 1..8 multiplies
++ * 640x480, fullscreen and smooth are 0 or 1; -1 leaves a setting alone. */
++void xbox_HostWindowConfigure(int scale, int fullscreen, int smooth);
+ #endif
+ 
+ #endif /* BURNOUT3_VIDEO_PLAYER_H */
+diff --git a/docs/runtime/environment-variables.md b/docs/runtime/environment-variables.md
+--- a/docs/runtime/environment-variables.md
++++ b/docs/runtime/environment-variables.md
+@@ -133,6 +133,7 @@
+ | `RECOMP_FB_VA=<va>` | follows the draw surface | Pins the window to one guest address. | `fb_present.c` |
+ | `RECOMP_FB_WINDOW_DUMP_EVERY=N` | 0 | With `RECOMP_FB_DUMP`: dumps what the window shows every N frames. | `fb_present.c` |
+ | `RECOMP_WINDOW_SCALE=1..8` | 2 | Client-area scale. | `fb_present.c`, `fb_present_sdl.c` |
++| `RECOMP_WINDOW_SMOOTH=1` | off | POSIX window: smooths the picture when it is scaled instead of showing hard pixels. | `fb_present_sdl.c` |
+ | `RECOMP_FULLSCREEN` | off | Starts fullscreen (Win32 and SDL presenters). | `fb_present.c`, `fb_present_sdl.c` |
+ | `RECOMP_HEADLESS` | off | No window and a dummy audio driver. | `fb_present_sdl.c`, `apu_sdl2.c` |
+ | `RECOMP_CLOSE_KEEPS_RUNNING=1` | off | Closing the window only closes it instead of exiting the process. | `fb_present.c` |

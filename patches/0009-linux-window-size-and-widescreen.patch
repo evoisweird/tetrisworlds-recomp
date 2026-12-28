@@ -1,0 +1,326 @@
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -32,8 +32,11 @@
+  * Knobs: RECOMP_PRESENT_VSYNC=0 presents without waiting for the display;
+  * RECOMP_WINDOW_SCALE=<n> sizes the window (default 2);
+  * RECOMP_FULLSCREEN=1 starts in borderless desktop fullscreen;
+- * RECOMP_WINDOW_SMOOTH=1 smooths the picture when it is scaled. A project can
+- * change the last three while running with xbox_HostWindowConfigure().
++ * RECOMP_WINDOW_SIZE=<w>x<h> sizes it exactly;
++ * RECOMP_WINDOW_SMOOTH=1 smooths the picture when it is scaled;
++ * RECOMP_WINDOW_WIDE=1 fills the window's own shape instead of 4:3, for a
++ * project that widens the title's projection to match (xbox_HostWindowAspect).
++ * A project can change these while running with xbox_HostWindowConfigure().
+  */
+ #if !defined(_WIN32)
+ 
+@@ -63,6 +66,7 @@
+     uint8_t *px;
+     size_t   cap;
+     uint32_t bpp;
++    uint32_t w;              /* 640, or 1280 for a wide anti-aliased frame */
+ };
+ 
+ /* What the window takes from SDL, and gives back on every way out. */
+@@ -106,8 +110,9 @@
+ 
+ /* The back slot is filled: make it the ready one. An unshown ready frame is
+  * overwritten (dropped), never waited for. */
+-static void publish(uint32_t bpp)
++static void publish(uint32_t bpp, uint32_t w)
+ {
++    s_slot[s_back].w = w;
+     s_slot[s_back].bpp = bpp;          /* only this thread touches s_back */
+     pthread_mutex_lock(&s_lock);
+     {
+@@ -170,16 +175,22 @@
+     }
+ }
+ 
++static volatile int s_wide;      /* the picture has the window's shape */
++
+ static void present_copy(uint32_t fb_va, uint32_t pitch)
+ {
+     struct fb_slot *s = &s_slot[s_back];
+     const uint8_t *src;
+-    uint32_t sx, bpp = surface_layout(pitch, &sx), y;
++    uint32_t sx, bpp = surface_layout(pitch, &sx), y, w = FB_W;
+     size_t need;
+ 
+     if (bpp != 2 && bpp != 4)
+         return;
+-    need = (size_t)FB_W * FB_H * bpp;
++    /* Stretched wide, both samples of a pixel are worth showing. A movie (one
++     * sample) stays at 640 and is shown 4:3. */
++    if (s_wide && sx == 2)
++        w = FB_W * 2;
++    need = (size_t)w * FB_H * bpp;
+     if (s->cap < need) {
+         uint8_t *n = (uint8_t *)realloc(s->px, need);
+         if (!n)
+@@ -189,8 +200,11 @@
+     }
+     src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
+     for (y = 0; y < FB_H; y++)
+-        copy_row(s->px + (size_t)y * FB_W * bpp, src + (size_t)y * pitch, bpp, sx);
+-    publish(bpp);
++        if (w == FB_W)
++            copy_row(s->px + (size_t)y * w * bpp, src + (size_t)y * pitch, bpp, sx);
++        else
++            memcpy(s->px + (size_t)y * w * bpp, src + (size_t)y * pitch, (size_t)w * bpp);
++    publish(bpp, w);
+ }
+ 
+ /* Called by the pushbuffer executor when the title flips. */
+@@ -327,17 +341,62 @@
+ }
+ 
+ /* What xbox_HostWindowConfigure asked for, -1 for no change. Written on any
+- * thread, taken by the window's loop. */
+-static int s_want_scale = -1, s_want_full = -1, s_want_smooth = -1;
++ * thread, taken by the window's loop. The size is width << 16 | height. */
++static int s_want_size = -1, s_want_full = -1, s_want_smooth = -1, s_want_wide = -1;
++static volatile float s_aspect;  /* of the window's drawable; 0 until it is open */
+ 
+-void xbox_HostWindowConfigure(int scale, int fullscreen, int smooth)
++void xbox_HostWindowConfigure(int width, int height, int fullscreen, int smooth, int wide)
+ {
+-    if (scale >= 1 && scale <= 8)
+-        __atomic_store_n(&s_want_scale, scale, __ATOMIC_RELEASE);
++    if (width >= 320 && height >= 240 && width <= 16384 && height <= 16384)
++        __atomic_store_n(&s_want_size, width << 16 | height, __ATOMIC_RELEASE);
+     if (fullscreen >= 0)
+         __atomic_store_n(&s_want_full, fullscreen != 0, __ATOMIC_RELEASE);
+     if (smooth >= 0)
+         __atomic_store_n(&s_want_smooth, smooth != 0, __ATOMIC_RELEASE);
++    if (wide >= 0)
++        __atomic_store_n(&s_want_wide, wide != 0, __ATOMIC_RELEASE);
++}
++
++float xbox_HostWindowAspect(void)
++{
++    return s_aspect;
++}
++
++/* A window as big as the desktop cannot fit beside its own frame: cover the
++ * screen instead. */
++static int covers_desktop(SDL_Window *win, int w, int h)
++{
++    SDL_DisplayMode m;
++    int d = SDL_GetWindowDisplayIndex(win);
++    return SDL_GetDesktopDisplayMode(d < 0 ? 0 : d, &m) == 0 && w >= m.w && h >= m.h;
++}
++
++static void set_window(SDL_Window *win, int w, int h, int full)
++{
++    int cover = full || covers_desktop(win, w, h);
++
++    SDL_SetWindowFullscreen(win, cover ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
++    if (!cover) {
++        SDL_SetWindowSize(win, w, h);
++        SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
++    }
++}
++
++/* Where a frame goes: all of the window, or the largest 4:3 part of it. */
++static void frame_rect(int out_w, int out_h, int wide, SDL_Rect *r)
++{
++    r->w = out_w;
++    r->h = out_h;
++    if (!wide) {
++        if (out_w * 3 > out_h * 4)
++            r->w = out_h * 4 / 3;
++        else
++            r->h = out_w * 3 / 4;
++    } else if (out_w * 3 < out_h * 4) {      /* taller than 4:3: never squeeze */
++        r->h = out_w * 3 / 4;
++    }
++    r->x = (out_w - r->w) / 2;
++    r->y = (out_h - r->h) / 2;
+ }
+ 
+ int xbox_HostWindowMain(int (*guest_main)(void))
+@@ -345,10 +404,10 @@
+     SDL_Window *win;
+     SDL_Renderer *ren;
+     SDL_Texture *tex = NULL;
+-    uint32_t tex_bpp = 0;
++    uint32_t tex_bpp = 0, tex_w = 0;
+     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
+     const char *e;
+-    int vsync, scale, smooth, quit = 0, guest_done = 0, dirty = 1;
++    int vsync, scale, smooth, full, win_w, win_h, quit = 0, guest_done = 0, dirty = 1;
+ 
+     /* Ctrl-C and SIGTERM keep their default meaning; SDL would turn them
+      * into an SDL_QUIT that a headless run never reads. Set before the
+@@ -364,7 +423,20 @@
+     if (scale < 1 || scale > 8)
+         scale = 2;
+ 
++    win_w = (int)FB_W * scale;
++    win_h = (int)FB_H * scale;
++    e = getenv("RECOMP_WINDOW_SIZE");
++    if (e) {
++        int w, h;
++        if (sscanf(e, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240
++                && w <= 16384 && h <= 16384) {
++            win_w = w;
++            win_h = h;
++        }
++    }
+     smooth = env_on("RECOMP_WINDOW_SMOOTH");
++    s_wide = env_on("RECOMP_WINDOW_WIDE");
++    full = env_on("RECOMP_FULLSCREEN");
+ 
+     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+     if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
+@@ -374,11 +446,11 @@
+     }
+     /* Honor the same fullscreen environment setting as the Windows presenter. */
+     Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+-    if (env_on("RECOMP_FULLSCREEN"))
++    if (full)
+         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+ 
+     win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+-                           (int)FB_W * scale, (int)FB_H * scale,
++                           win_w, win_h,
+                            window_flags);
+     ren = win ? SDL_CreateRenderer(win, -1,
+                                    vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
+@@ -391,7 +463,8 @@
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+         return guest_main();
+     }
+-    SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
++    if (!full && covers_desktop(win, win_w, win_h))
++        set_window(win, win_w, win_h, 0);
+     {
+         SDL_RendererInfo ri;
+         if (SDL_GetRendererInfo(ren, &ri) == 0)
+@@ -430,7 +503,7 @@
+         SDL_Event ev;
+         uint64_t seq, now;
+         const uint8_t *px = NULL;
+-        uint32_t bpp = 0, pitch = 0;
++        uint32_t bpp = 0, pitch = 0, w = FB_W;
+ 
+         /* Before the first flip, poll at the display rate: the window then
+          * reads the display surface itself. After, the flip's event wakes
+@@ -455,23 +528,31 @@
+ 
+         {
+             int w_full = __atomic_exchange_n(&s_want_full, -1, __ATOMIC_ACQ_REL);
+-            int w_scale = __atomic_exchange_n(&s_want_scale, -1, __ATOMIC_ACQ_REL);
++            int w_size = __atomic_exchange_n(&s_want_size, -1, __ATOMIC_ACQ_REL);
+             int w_smooth = __atomic_exchange_n(&s_want_smooth, -1, __ATOMIC_ACQ_REL);
++            int w_wide = __atomic_exchange_n(&s_want_wide, -1, __ATOMIC_ACQ_REL);
++            int out_w, out_h;
+ 
+-            if (w_full >= 0)
+-                SDL_SetWindowFullscreen(win, w_full ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+-            if (w_scale > 0) {
+-                SDL_SetWindowSize(win, (int)FB_W * w_scale, (int)FB_H * w_scale);
+-                SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
++            if (w_size > 0) {
++                win_w = w_size >> 16;
++                win_h = w_size & 0xFFFF;
+             }
++            if (w_full >= 0)
++                full = w_full;
++            if (w_full >= 0 || w_size > 0)
++                set_window(win, win_w, win_h, full);
+             if (w_smooth >= 0) {
+                 smooth = w_smooth;
+                 if (tex)
+                     SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear
+                                                         : SDL_ScaleModeNearest);
+             }
+-            if (w_full >= 0 || w_scale > 0 || w_smooth >= 0)
++            if (w_wide >= 0)
++                s_wide = w_wide;
++            if (w_full >= 0 || w_size > 0 || w_smooth >= 0 || w_wide >= 0)
+                 dirty = 1;
++            if (SDL_GetRendererOutputSize(ren, &out_w, &out_h) == 0 && out_h > 0)
++                s_aspect = (float)out_w / (float)out_h;
+         }
+ 
+         pthread_mutex_lock(&s_lock);
+@@ -487,7 +568,8 @@
+             shown_seq = seq;
+             px = s_slot[s_front].px;
+             bpp = s_slot[s_front].bpp;
+-            pitch = FB_W * bpp;
++            w = s_slot[s_front].w;
++            pitch = w * bpp;
+         } else if (!shown_seq && s_fb_va && s_fb_pitch) {
+             /* No flip yet: the display surface, as the GDI window reads it. */
+             bpp = s_fb_pitch / FB_W;
+@@ -496,14 +578,15 @@
+                 px = (const uint8_t *)((uintptr_t)s_fb_va + xbox_GetMemoryOffset());
+         }
+         if (px) {
+-            if (!tex || bpp != tex_bpp) {
++            if (!tex || bpp != tex_bpp || w != tex_w) {
+                 if (tex)
+                     SDL_DestroyTexture(tex);
+                 tex = SDL_CreateTexture(ren, bpp == 4 ? SDL_PIXELFORMAT_RGB888
+                                                       : SDL_PIXELFORMAT_RGB565,
+                                         SDL_TEXTUREACCESS_STREAMING,
+-                                        (int)FB_W, (int)FB_H);
++                                        (int)w, (int)FB_H);
+                 tex_bpp = bpp;
++                tex_w = w;
+                 if (tex)
+                     SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear
+                                                         : SDL_ScaleModeNearest);
+@@ -516,8 +599,13 @@
+             dirty = 0;
+             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+             SDL_RenderClear(ren);
+-            if (tex)
+-                SDL_RenderCopy(ren, tex, NULL, NULL);
++            if (tex) {
++                SDL_Rect dst;
++                int out_w = (int)FB_W, out_h = (int)FB_H;
++                SDL_GetRendererOutputSize(ren, &out_w, &out_h);
++                frame_rect(out_w, out_h, tex_w > FB_W, &dst);
++                SDL_RenderCopy(ren, tex, NULL, &dst);
++            }
+             SDL_RenderPresent(ren);
+         }
+ 
+diff --git a/src/video/video_player.h b/src/video/video_player.h
+--- a/src/video/video_player.h
++++ b/src/video/video_player.h
+@@ -77,9 +77,14 @@
+  * just calls guest_main. */
+ int  xbox_HostWindowMain(int (*guest_main)(void));
+ 
+-/* POSIX hosts: change the open window from any thread. scale 1..8 multiplies
+- * 640x480, fullscreen and smooth are 0 or 1; -1 leaves a setting alone. */
+-void xbox_HostWindowConfigure(int scale, int fullscreen, int smooth);
++/* POSIX hosts: change the open window from any thread; -1 leaves a setting
++ * alone (both of width and height for the size). A size that covers the desktop
++ * goes fullscreen. wide fills the window's shape rather than 4:3. */
++void xbox_HostWindowConfigure(int width, int height, int fullscreen, int smooth, int wide);
++
++/* Width over height of the window's picture area, 0 while there is no window.
++ * With wide set, a project widens the title's projection by this over 4/3. */
++float xbox_HostWindowAspect(void);
+ #endif
+ 
+ #endif /* BURNOUT3_VIDEO_PLAYER_H */
+diff --git a/docs/runtime/environment-variables.md b/docs/runtime/environment-variables.md
+--- a/docs/runtime/environment-variables.md
++++ b/docs/runtime/environment-variables.md
+@@ -133,6 +133,8 @@
+ | `RECOMP_FB_VA=<va>` | follows the draw surface | Pins the window to one guest address. | `fb_present.c` |
+ | `RECOMP_FB_WINDOW_DUMP_EVERY=N` | 0 | With `RECOMP_FB_DUMP`: dumps what the window shows every N frames. | `fb_present.c` |
+ | `RECOMP_WINDOW_SCALE=1..8` | 2 | Client-area scale. | `fb_present.c`, `fb_present_sdl.c` |
++| `RECOMP_WINDOW_SIZE=<w>x<h>` | `RECOMP_WINDOW_SCALE` | POSIX window: exact size. One that covers the desktop goes fullscreen. | `fb_present_sdl.c` |
++| `RECOMP_WINDOW_WIDE=1` | off | POSIX window: stretches an anti-aliased frame to the window's shape instead of 4:3. Only right for a project that widens the title's projection by `xbox_HostWindowAspect()`. | `fb_present_sdl.c` |
+ | `RECOMP_WINDOW_SMOOTH=1` | off | POSIX window: smooths the picture when it is scaled instead of showing hard pixels. | `fb_present_sdl.c` |
+ | `RECOMP_FULLSCREEN` | off | Starts fullscreen (Win32 and SDL presenters). | `fb_present.c`, `fb_present_sdl.c` |
+ | `RECOMP_HEADLESS` | off | No window and a dummy audio driver. | `fb_present_sdl.c`, `apu_sdl2.c` |

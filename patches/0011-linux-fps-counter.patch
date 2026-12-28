@@ -1,0 +1,204 @@
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+index 926714d..1e481d2 100644
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -423,6 +423,89 @@ static void frame_rect(int out_w, int out_h, int wide, SDL_Rect *r)
+     r->y = (out_h - r->h) / 2;
+ }
+ 
++/* ── The frame rate counter ───────────────────────────────────────────── */
++
++static int      s_counter_size;             /* 0 off, 1 small .. 3 large */
++static uint32_t s_counter_rgb = 0xFFFFFF;
++static SDL_Renderer *s_ren;                 /* NULL: drawing with nv2a_gl */
++
++void xbox_HostWindowCounter(int size, uint32_t rgb)
++{
++    __atomic_store_n(&s_counter_rgb, rgb, __ATOMIC_RELAXED);
++    __atomic_store_n(&s_counter_size, size < 0 ? 0 : size > 3 ? 3 : size, __ATOMIC_RELAXED);
++}
++
++static void fill(int x, int y, int w, int h, int win_h, uint32_t rgb)
++{
++    SDL_Rect r = { x, y, w, h };
++
++    if (s_ren) {
++        SDL_SetRenderDrawColor(s_ren, rgb >> 16 & 0xFF, rgb >> 8 & 0xFF, rgb & 0xFF, 255);
++        SDL_RenderFillRect(s_ren, &r);
++    } else {
++        nv2a_gl_fill(&r, win_h, rgb);
++    }
++}
++
++/* Frames the title finished a second, over the last half second. Drawn last
++ * into each picture, with a dark edge so it reads on any background. */
++static void draw_counter(int win_h)
++{
++    /* 5x7 dots, the leftmost in bit 4: the digits, F, P, S */
++    static const uint8_t font[13][7] = {
++        { 14, 17, 19, 21, 25, 17, 14 }, { 4, 12, 4, 4, 4, 4, 14 },
++        { 14, 17, 1, 2, 4, 8, 31 },     { 31, 2, 4, 2, 1, 17, 14 },
++        { 2, 6, 10, 18, 31, 2, 2 },     { 31, 16, 30, 1, 1, 17, 14 },
++        { 6, 8, 16, 30, 17, 17, 14 },   { 31, 1, 2, 4, 8, 8, 8 },
++        { 14, 17, 17, 14, 17, 17, 14 }, { 14, 17, 17, 15, 1, 2, 12 },
++        { 31, 16, 16, 30, 16, 16, 16 }, { 30, 17, 17, 30, 16, 16, 16 },
++        { 15, 16, 16, 14, 1, 1, 30 },
++    };
++    static const int quarters[4] = { 0, 4, 7, 11 };   /* dots at 480 lines, x4 */
++    static uint64_t since, flips_then;
++    static unsigned fps;
++    int size = __atomic_load_n(&s_counter_size, __ATOMIC_RELAXED);
++    uint32_t rgb = __atomic_load_n(&s_counter_rgb, __ATOMIC_RELAXED);
++    uint64_t now = now_ms(), flips = __atomic_load_n(&s_flips, __ATOMIC_RELAXED);
++    int glyph[16], n = 0, dot, edge, pass, i, row, col, run;
++    char digits[12];
++
++    if (now - since >= 500) {
++        if (since)
++            fps = (unsigned)(((flips - flips_then) * 1000 + (now - since) / 2) / (now - since));
++        since = now;
++        flips_then = flips;
++    }
++    if (!size)
++        return;
++    snprintf(digits, sizeof digits, "%u", fps);
++    for (i = 0; digits[i]; i++)
++        glyph[n++] = digits[i] - '0';
++    glyph[n++] = -1;
++    glyph[n++] = 10;
++    glyph[n++] = 11;
++    glyph[n++] = 12;
++
++    dot = (win_h * quarters[size] + 960) / 1920;
++    if (dot < 1)
++        dot = 1;
++    edge = (dot + 1) / 2;
++    for (pass = 0; pass < 2; pass++)
++        for (i = 0; i < n; i++)
++            for (row = 0; row < 7 && glyph[i] >= 0; row++)
++                for (col = 0; col < 5; col += run) {
++                    int bits = font[glyph[i]][row], grow = pass ? 0 : edge;
++                    for (run = 0; col + run < 5 && (bits >> (4 - col - run) & 1); run++)
++                        ;
++                    if (!run) {
++                        run = 1;
++                        continue;
++                    }
++                    fill((3 + i * 6 + col) * dot - grow, (3 + row) * dot - grow,
++                         run * dot + 2 * grow, dot + 2 * grow, win_h, pass ? rgb : 0);
++                }
++}
++
+ /* The renderer draws the picture at the size it is shown at; fullscreen, the
+  * chosen window height is the most it draws. */
+ static void configure_gpu(int out_w, int out_h, int wide, int full, int max_h, int smooth)
+@@ -520,6 +603,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+                     FB_W, FB_H, ri.name, vsync ? "on" : "off");
+     }
+ 
++    s_ren = ren;
+     atexit(close_atexit);
+     s_guest_done_event = SDL_RegisterEvents(2);
+     if (s_guest_done_event == (Uint32)-1) {
+@@ -614,7 +698,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+                     shown_seq = n;
+                     dirty = 0;
+                     frame_rect(out_w, out_h, s_wide, &dst);
+-                    nv2a_gl_show(win, &dst);
++                    nv2a_gl_show(win, &dst, draw_counter);
+                 }
+             }
+         }
+@@ -671,6 +755,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+                 SDL_GetRendererOutputSize(ren, &out_w, &out_h);
+                 frame_rect(out_w, out_h, tex_w > FB_W, &dst);
+                 SDL_RenderCopy(ren, tex, NULL, &dst);
++                draw_counter(out_h);
+             }
+             SDL_RenderPresent(ren);
+         }
+diff --git a/src/video/nv2a_gl.c b/src/video/nv2a_gl.c
+index b68b941..3cb4fa6 100644
+--- a/src/video/nv2a_gl.c
++++ b/src/video/nv2a_gl.c
+@@ -45,7 +45,11 @@ int nv2a_gl_start(SDL_Window *win, int vsync, void (*wake)(void))
+ }
+ void nv2a_gl_configure(int w, int h, int s) { (void)w; (void)h; (void)s; }
+ unsigned nv2a_gl_frames(void) { return 0; }
+-void nv2a_gl_show(SDL_Window *win, const SDL_Rect *r) { (void)win; (void)r; }
++void nv2a_gl_show(SDL_Window *win, const SDL_Rect *r, void (*overlay)(int))
++{
++    (void)win; (void)r; (void)overlay;
++}
++void nv2a_gl_fill(const SDL_Rect *r, int h, uint32_t rgb) { (void)r; (void)h; (void)rgb; }
+ 
+ #else
+ 
+@@ -1277,7 +1281,17 @@ fail:
+     return 0;
+ }
+ 
+-void nv2a_gl_show(SDL_Window *win, const SDL_Rect *r)
++void nv2a_gl_fill(const SDL_Rect *r, int win_h, uint32_t rgb)
++{
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(r->x, win_h - r->y - r->h, r->w, r->h);
++    glClearColor((float)(rgb >> 16 & 0xFF) / 255.0f, (float)(rgb >> 8 & 0xFF) / 255.0f,
++                 (float)(rgb & 0xFF) / 255.0f, 1.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++    glDisable(GL_SCISSOR_TEST);
++}
++
++void nv2a_gl_show(SDL_Window *win, const SDL_Rect *r, void (*overlay)(int win_h))
+ {
+     static unsigned seen;
+     Frame *f;
+@@ -1310,6 +1324,7 @@ void nv2a_gl_show(SDL_Window *win, const SDL_Rect *r)
+             glDeleteSync(f->shown);
+         f->shown = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+     }
++    overlay(h);
+     SDL_GL_SwapWindow(win);
+ }
+ 
+diff --git a/src/video/nv2a_gl.h b/src/video/nv2a_gl.h
+index 7324fde..3905d41 100644
+--- a/src/video/nv2a_gl.h
++++ b/src/video/nv2a_gl.h
+@@ -7,6 +7,7 @@
+ #define XBOXRECOMP_NV2A_GL_H
+ 
+ #include <SDL.h>
++#include <stdint.h>
+ 
+ /* All on the window's thread. Attributes are set before the window is made
+  * (with SDL_WINDOW_OPENGL); start makes the contexts and registers the back
+@@ -22,7 +23,11 @@ void nv2a_gl_configure(int width, int height, int samples);
+ /* Counts the frames finished so far. */
+ unsigned nv2a_gl_frames(void);
+ 
+-/* Draw the newest frame into rectangle r of the window and swap. */
+-void nv2a_gl_show(SDL_Window *win, const SDL_Rect *r);
++/* Draw the newest frame into rectangle r of the window, let `overlay` draw on
++ * top of it with nv2a_gl_fill, and swap. */
++void nv2a_gl_show(SDL_Window *win, const SDL_Rect *r, void (*overlay)(int win_h));
++
++/* Fill a rectangle of a window win_h pixels high, y from the top. */
++void nv2a_gl_fill(const SDL_Rect *r, int win_h, uint32_t rgb);
+ 
+ #endif
+diff --git a/src/video/video_player.h b/src/video/video_player.h
+index f4b7be0..93cc132 100644
+--- a/src/video/video_player.h
++++ b/src/video/video_player.h
+@@ -82,6 +82,10 @@ int  xbox_HostWindowMain(int (*guest_main)(void));
+  * goes fullscreen. wide fills the window's shape rather than 4:3. */
+ void xbox_HostWindowConfigure(int width, int height, int fullscreen, int smooth, int wide);
+ 
++/* POSIX hosts: a frame rate counter in the window's top left corner, from any
++ * thread. size: 0 off, 1 small, 2 medium, 3 large. */
++void xbox_HostWindowCounter(int size, uint32_t rgb);
++
+ /* POSIX hosts: end the program as closing the window does, from any thread. */
+ void xbox_HostWindowClose(void);
+ 

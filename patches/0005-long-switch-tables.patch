@@ -1,0 +1,119 @@
+diff --git a/tools/recomp/lifter.py b/tools/recomp/lifter.py
+index 02387bf..826ead3 100644
+--- a/tools/recomp/lifter.py
++++ b/tools/recomp/lifter.py
+@@ -30,6 +30,11 @@ from .config import is_code_address, is_data_address, va_to_file_offset
+ #   Get-ChildItem "$env:WINSDK/Lib/*/um/x64" -Filter *.lib | ForEach-Object {
+ #     & dumpbin /exports $_ }  # then keep the indent-only identifier lines
+ _WIN32_EXPORTS = set()
++# Longest switch table read, the same bound tools/disasm measures with
++# (engine.resync_jump_tables). A flex scanner has one arm per rule, so tables
++# past 256 entries exist, and an arm cut off here is a jump nothing resolves.
++MAX_TABLE_ENTRIES = 512
++
+ _DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+ _WIN32_EXPORTS_FILE = os.path.join(_DATA_DIR, "win32_api_names.txt")
+ if os.path.exists(_WIN32_EXPORTS_FILE):
+@@ -2890,7 +2895,7 @@ class Lifter:
+         """Check if a jump target is outside the current function."""
+         return not (self.func_start <= addr < self.func_end)
+ 
+-    def _read_jump_table(self, table_va, max_entries=256):
++    def _read_jump_table(self, table_va, max_entries=MAX_TABLE_ENTRIES):
+         """Read 32-bit jump table entries from the XBE at a given VA.
+         Returns list of target addresses. Stops when an entry is not a
+         valid code address or max_entries is reached.
+@@ -3007,7 +3012,7 @@ class Lifter:
+             inside.append(target)
+         return inside
+ 
+-    def _read_jump_table_backward(self, last_va, max_entries=256):
++    def _read_jump_table_backward(self, last_va, max_entries=MAX_TABLE_ENTRIES):
+         """Like _read_jump_table, reading downward from last_va."""
+         targets = []
+         for i in range(max_entries):
+diff --git a/tools/recomp/test_switch_table_long.py b/tools/recomp/test_switch_table_long.py
+new file mode 100644
+index 0000000..216acec
+--- /dev/null
++++ b/tools/recomp/test_switch_table_long.py
+@@ -0,0 +1,48 @@
++"""
++Self-check for switch tables longer than 256 entries.
++
++Run: py -3 tools/recomp/test_switch_table_long.py
++
++A flex scanner dispatches with one arm per rule. Tetris Worlds has one of 262
++entries (0x00035404) and one of 354 (0x0003C05C). Reading stopped after 256,
++so the arms behind that were neither gotos nor functions, and the scanner's
++end-of-buffer action, slot 260, was a jump nothing resolved.
++"""
++
++import os
++import sys
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
++
++from tools.recomp import config  # noqa: E402
++from tools.recomp.translator import FunctionTranslator  # noqa: E402
++
++BASE = 0x00010000
++TABLE = BASE + 16
++COUNT = 262
++
++
++def test_arms_past_slot_255_are_lifted():
++    first = TABLE + 4 * COUNT + 8
++    arms = [first + 6 * i for i in range(COUNT)]
++    code = b"\xFF\x24\x85" + TABLE.to_bytes(4, "little")
++    code += b"\x90" * (TABLE - BASE - len(code))
++    code += b"".join(arm.to_bytes(4, "little") for arm in arms)
++    code += b"\x00" * 8
++    for number in range(COUNT):
++        code += b"\xB8" + number.to_bytes(4, "little") + b"\xC3"
++    config._install(
++        [config.Section(".text", BASE, len(code), 0, len(code), True)],
++        entry_point=BASE, kernel_thunk_addr=BASE, origin="long-switch-test")
++    db = {BASE: {"start": f"0x{BASE:08X}", "end": BASE + len(code),
++                 "_addr": BASE, "size": len(code)}}
++    out = FunctionTranslator(code, db).translate_function(BASE, db[BASE])
++    assert f"switch: {COUNT} entries" in out
++    for arm in arms:
++        assert f"goto loc_{arm:08X};" in out, f"arm {arm:#x} missing"
++        assert f"loc_{arm:08X}: ;" in out, f"label {arm:#x} missing"
++
++
++if __name__ == "__main__":
++    test_arms_past_slot_255_are_lifted()
++    print("ok")
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index b4664f6..a525b21 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -26,7 +26,7 @@ from .config import va_to_file_offset, is_code_address
+ from . import config as _config
+ from .disasm import Disassembler
+ from .function_split import split_function
+-from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
++from .lifter import (MAX_TABLE_ENTRIES, Lifter, lift_basic_block, detect_seh_helpers,
+                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
+                      detect_setjmp_helpers, _func_ident, _operand_width,
+                      publish_flags)
+@@ -1465,7 +1465,7 @@ class FunctionTranslator:
+         arms = {}
+         for start, end, table in sites:
+             following = bisect.bisect_right(tables, table)
+-            limit = table + 4 * 256
++            limit = table + 4 * MAX_TABLE_ENTRIES
+             if following < len(tables):
+                 limit = min(limit, tables[following])
+             # MSVC places a switch table after the code it indexes.
+@@ -1828,7 +1828,7 @@ class FunctionTranslator:
+         return None
+ 
+     def _read_local_jump_table(self, table_va, lower, upper,
+-                               max_entries=256, min_entry_va=None):
++                               max_entries=MAX_TABLE_ENTRIES, min_entry_va=None):
+         """Read the contiguous pointer cluster around an indexed-jump base."""
+         def scan(step, first):
+             targets = []

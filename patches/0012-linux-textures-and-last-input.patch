@@ -1,0 +1,454 @@
+--- a/src/input/README.md
++++ b/src/input/README.md
+@@ -154,6 +154,9 @@
+ `tests/input_keyboard_map` compares it, byte for byte, with a frozen copy of
+ v0.14.0's resolver.
+ 
++- `xbox_InputLastUsed()` (macOS, Linux) says whether the player last used the
++  keyboard or a pad, for a project that shows the matching button names. A pad
++  just connected counts as used; with none left it is the keyboard.
+ - Keys are read only while the game's window has the focus. Losing the
+   focus (and on SDL, hiding or minimising the window) releases every key.
+ - Letters follow the keyboard layout (the key labelled Z), not the physical
+--- a/src/input/keyboard.c
++++ b/src/input/keyboard.c
+@@ -175,6 +175,26 @@
+     }
+ }
+ 
++static unsigned s_map_presses;
++
++unsigned xbox_InputKeyboardPresses(void)
++{
++    return s_map_presses;
++}
++
++/* From the polled state, since xbox_FramebufferKeyPresses has one reader a key. */
++static void count_presses(const InputBindings *b, const uint8_t *down)
++{
++    static uint8_t was[INPUT_KEY_COUNT];
++
++    for (int c = 0; c < INPUT_CONTROL_COUNT; c++)
++        for (int i = 0; i < b->count[c]; i++) {
++            int vk = b->key[c][i];
++            s_map_presses += down[vk] && !was[vk];
++            was[vk] = down[vk];
++        }
++}
++
+ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
+ {
+     static DWORD packet;
+@@ -185,6 +205,7 @@
+     for (int vk = 0; vk < INPUT_KEY_COUNT; vk++)
+         down[vk] = s_key_down[vk];
+     xbox_InputKeyboardBindings(&b);
++    count_presses(&b, down);
+ 
+     memset(out, 0, sizeof *out);
+     /* Buttons set their bit, analog keys read 255 (a title that reads
+--- a/src/input/keyboard.h
++++ b/src/input/keyboard.h
+@@ -126,6 +126,9 @@
+  * xbox_InputKeyboardState(). */
+ int  xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out);
+ 
++/* Counts the presses of the map's keys so far, at the last poll. */
++unsigned xbox_InputKeyboardPresses(void);
++
+ /* The map, row by row (tests, and the table in README.md). */
+ enum { XBOX_KEY_BUTTON, XBOX_KEY_ANALOG, XBOX_KEY_AXIS };
+ enum { XBOX_KEY_LX, XBOX_KEY_LY, XBOX_KEY_RX, XBOX_KEY_RY };
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -187,6 +187,51 @@
+  * happen on the main thread; so then this side only reads them. */
+ static SDL_atomic_t g_main_pump;
+ 
++/* xbox_InputLastUsed. Pads: what was held on each at the last poll. */
++static SDL_atomic_t g_last_used;            /* XBOX_INPUT_*, keyboard at first */
++static unsigned     g_held[XBOX_MAX_CONTROLLERS];
++
++int xbox_InputLastUsed(void)
++{
++    return SDL_AtomicGet(&g_last_used);
++}
++
++/* With the joysticks locked, when a pad has gone. */
++static void pad_gone(DWORD port)
++{
++    g_held[port] = 0;
++    for (int i = 0; i < XBOX_MAX_CONTROLLERS; i++)
++        if (g_pads[i])
++            return;
++    SDL_AtomicSet(&g_last_used, XBOX_INPUT_KEYBOARD);
++}
++
++/* A button going down or a stick pushed over halfway: not one that merely rests
++ * off its centre. */
++static void note_pad(DWORD port, const XBOX_GAMEPAD *g)
++{
++    const SHORT stick[4] = { g->sThumbLX, g->sThumbLY, g->sThumbRX, g->sThumbRY };
++    unsigned held = g->wButtons;
++
++    for (int i = 0; i < 8; i++)
++        held |= (unsigned)(g->bAnalogButtons[i] > 127) << (16 + i);
++    for (int i = 0; i < 4; i++)
++        held |= (unsigned)(stick[i] > 16384 || stick[i] < -16384) << (24 + i);
++    if (held & ~g_held[port])
++        SDL_AtomicSet(&g_last_used, XBOX_INPUT_PAD);
++    g_held[port] = held;
++}
++
++static void note_keyboard(void)
++{
++    static unsigned seen;
++    unsigned n = xbox_InputKeyboardPresses();
++
++    if (n != seen)
++        SDL_AtomicSet(&g_last_used, XBOX_INPUT_KEYBOARD);
++    seen = n;
++}
++
+ void xbox_InputSetMainPump(int on)
+ {
+     SDL_AtomicSet(&g_main_pump, on);
+@@ -219,6 +264,7 @@
+             SDL_GameControllerClose(g_pads[slot]);
+             g_pads[slot] = NULL;
+             g_controller_connected[slot] = FALSE;
++            pad_gone((DWORD)slot);
+         }
+     }
+ 
+@@ -242,6 +288,7 @@
+         if (controller) {
+             g_pads[slot] = controller;
+             g_controller_connected[slot] = TRUE;
++            SDL_AtomicSet(&g_last_used, XBOX_INPUT_PAD);
+         }
+     }
+ }
+@@ -271,6 +318,7 @@
+             SDL_GameControllerClose(g_pads[i]);
+             g_pads[i] = NULL;
+             g_controller_connected[i] = FALSE;
++            pad_gone((DWORD)i);
+         }
+         any |= g_pads[i] != NULL;
+     }
+@@ -300,8 +348,10 @@
+     SDL_GameController *c = controller_for_port_locked(dwPort);
+     if (!c) {
+         SDL_UnlockJoysticks();
+-        if (dwPort == 0 && xbox_InputKeyboardPoll(pState))
++        if (dwPort == 0 && xbox_InputKeyboardPoll(pState)) {
++            note_keyboard();
+             return ERROR_SUCCESS;
++        }
+         return ERROR_DEVICE_NOT_CONNECTED;
+     }
+ 
+@@ -346,10 +396,13 @@
+     pState->Gamepad.sThumbRX = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTX);
+     pState->Gamepad.sThumbRY =
+         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
++    note_pad(dwPort, &pState->Gamepad);
+     SDL_UnlockJoysticks();
+ 
+-    if (dwPort == 0)
++    if (dwPort == 0) {
+         keyboard_merge(pState);
++        note_keyboard();
++    }
+     return ERROR_SUCCESS;
+ }
+ 
+--- a/src/input/xinput_xbox.h
++++ b/src/input/xinput_xbox.h
+@@ -114,6 +114,13 @@
+  * active, and keeps SDL alive at shutdown while controller handles are open. */
+ void xbox_InputSetMainPump(int on);
+ int xbox_InputAnyOpen(void);
++
++/* What the player is using, for the button names a project shows: the pad or
++ * keyboard (RECOMP_KEYBOARD) used last. A pad just connected counts as used,
++ * and with no pad left it is the keyboard. From any thread; it follows the
++ * title's own polling. */
++enum { XBOX_INPUT_KEYBOARD, XBOX_INPUT_PAD };
++int xbox_InputLastUsed(void);
+ #endif
+ 
+ #ifdef __cplusplus
+--- a/src/video/nv2a_gl.c
++++ b/src/video/nv2a_gl.c
+@@ -28,6 +28,7 @@
+ #if !defined(_WIN32)
+ 
+ #include "nv2a_gl.h"
++#include "video_player.h"
+ 
+ #if defined(__has_include)
+ #if __has_include(<GL/glcorearb.h>)
+@@ -50,6 +51,11 @@
+     (void)win; (void)r; (void)overlay;
+ }
+ void nv2a_gl_fill(const SDL_Rect *r, int h, uint32_t rgb) { (void)r; (void)h; (void)rgb; }
++void xbox_HostWindowTextures(int (*identify)(const uint32_t *, int, int),
++                             const XboxHostTexture *(*pick)(int))
++{
++    (void)identify; (void)pick;
++}
+ 
+ #else
+ 
+@@ -107,6 +113,7 @@
+     X(PFNGLGENRENDERBUFFERSPROC, GenRenderbuffers) \
+     X(PFNGLGENSAMPLERSPROC, GenSamplers) \
+     X(PFNGLGENTEXTURESPROC, GenTextures) \
++    X(PFNGLGENERATEMIPMAPPROC, GenerateMipmap) \
+     X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays) \
+     X(PFNGLGETERRORPROC, GetError) \
+     X(PFNGLGETFLOATVPROC, GetFloatv) \
+@@ -686,6 +693,7 @@
+     uint64_t hash;
+     GLuint   tex;
+     int      ok;                    /* 0: a format nothing decodes, white */
++    int      number;                /* from s_identify, 0: the title's own */
+     unsigned checked, used;         /* s_epoch */
+ } CachedTex;
+ 
+@@ -695,6 +703,41 @@
+ static int       s_ntex;
+ static GLuint    s_white;
+ 
++/* The project's pictures in place of the title's (xbox_HostWindowTextures). */
++static int (*s_identify)(const uint32_t *argb, int width, int height);
++static const XboxHostTexture *(*s_pick)(int number);
++
++void xbox_HostWindowTextures(int (*identify)(const uint32_t *argb, int width, int height),
++                             const XboxHostTexture *(*pick)(int number))
++{
++    s_identify = pick ? identify : NULL;
++    s_pick = pick;
++}
++
++/* The project's picture for a numbered texture, uploaded at its first use; 0
++ * for the title's own. */
++static GLuint replacement(int number)
++{
++    static struct { const XboxHostTexture *from; GLuint tex; } made[64];
++    const XboxHostTexture *t = s_pick(number);
++    int i;
++
++    if (!t)
++        return 0;
++    for (i = 0; i < 64 && made[i].from; i++)
++        if (made[i].from == t)
++            return made[i].tex;
++    if (i == 64)
++        return 0;
++    made[i].from = t;
++    made[i].tex = new_texture(t->width, t->height);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t->width, t->height, 0,
++                 GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, t->argb);
++    glGenerateMipmap(GL_TEXTURE_2D);
++    return made[i].tex;
++}
++
+ static void tex_upload(CachedTex *c, const Nv2aStage *st, int fresh)
+ {
+     static uint32_t *px;
+@@ -715,6 +758,8 @@
+         c->ok = nv2a_backend_decode_stage(st, lv, px);
+         if (!c->ok)
+             break;
++        if (lv == 0)
++            c->number = s_identify ? s_identify(px, (int)w, (int)h) : 0;
+         if (fresh)
+             glTexImage2D(GL_TEXTURE_2D, (GLint)lv, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0,
+                          GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, px);
+@@ -774,7 +819,7 @@
+ 
+ /* Titles rewrite textures in place (movies, text), so each is looked at once
+  * a frame; a changed one is uploaded again. */
+-static GLuint find_texture(const Nv2aStage *st)
++static GLuint find_texture(const Nv2aStage *st, int *number)
+ {
+     CachedTex key, *c;
+     unsigned at;
+@@ -801,7 +846,7 @@
+             if (s_ntex >= MAX_TEX / 2)
+                 tex_sweep(0);
+             if (s_ntex >= MAX_TEX / 2)
+-                return s_white;
++                return *number = 0, s_white;
+             for (at = tex_slot(&key); s_tex[at].tex; at = (at + 1) & (MAX_TEX - 1))
+                 ;
+             c = &s_tex[at];
+@@ -822,6 +867,7 @@
+         }
+     }
+     c->used = s_epoch;
++    *number = c->ok ? c->number : 0;
+     return c->ok ? c->tex : s_white;
+ }
+ 
+@@ -1022,8 +1068,18 @@
+             tex[i] = from->rtex;
+             use_sampler(i, st, 0);
+         } else {
+-            tex[i] = find_texture(st);
+-            use_sampler(i, st, nv2a_backend_stage_levels(st) > 1);
++            int number;
++            GLuint own;
++            tex[i] = find_texture(st, &number);
++            own = number ? replacement(number) : 0;
++            if (own) {
++                Nv2aStage smooth = *st;         /* its own size: always filtered */
++                smooth.tex.filter = 0x02060000;
++                tex[i] = own;
++                use_sampler(i, &smooth, 1);
++            } else {
++                use_sampler(i, st, nv2a_backend_stage_levels(st) > 1);
++            }
+         }
+     }
+     if (copied)
+--- a/src/video/video_player.h
++++ b/src/video/video_player.h
+@@ -86,6 +86,21 @@
+  * thread. size: 0 off, 1 small, 2 medium, 3 large. */
+ void xbox_HostWindowCounter(int size, uint32_t rgb);
+ 
++/* POSIX hosts, drawing on the graphics card (RECOMP_GPU=1): pictures of the
++ * project's own in place of the title's textures. Set it before the window
++ * opens; both functions run on the thread that draws.
++ * identify: is given each texture once, when the title first draws with it or
++ *   has changed it, and returns 0 to leave it alone or a number for it.
++ * pick: is asked at every use of a numbered texture what to draw now; NULL is
++ *   the title's own. A picture may have any size, covers the same area, and must
++ *   stay as it is: the address stands for the contents. */
++typedef struct {
++    int width, height;
++    const uint32_t *argb;       /* rows from the top, no gaps */
++} XboxHostTexture;
++void xbox_HostWindowTextures(int (*identify)(const uint32_t *argb, int width, int height),
++                             const XboxHostTexture *(*pick)(int number));
++
+ /* POSIX hosts: end the program as closing the window does, from any thread. */
+ void xbox_HostWindowClose(void);
+ 
+--- a/tests/input_sdl_hotplug/test_main.c
++++ b/tests/input_sdl_hotplug/test_main.c
+@@ -25,6 +25,8 @@
+ static pthread_mutex_t s_joystick_lock = PTHREAD_MUTEX_INITIALIZER;
+ static _Atomic int s_lock_balance;
+ static int s_fail;
++static int s_a_held = 1;
++static Sint16 s_left_x;
+ 
+ #define CHECK(c) do { \
+     if (!(c)) { \
+@@ -33,10 +35,19 @@
+     } \
+ } while (0)
+ 
++static int s_keyboard;              /* RECOMP_KEYBOARD */
++static unsigned s_key_presses;
++
+ int xbox_InputKeyboardPoll(XBOX_INPUT_STATE *state)
+ {
+-    (void)state;
+-    return 0;
++    if (s_keyboard)
++        memset(state, 0, sizeof *state);
++    return s_keyboard;
++}
++
++unsigned xbox_InputKeyboardPresses(void)
++{
++    return s_key_presses;
+ }
+ 
+ int SDL_SetHint(const char *name, const char *value)
+@@ -115,14 +126,13 @@
+ Uint8 SDL_GameControllerGetButton(SDL_GameController *controller, int button)
+ {
+     (void)controller;
+-    return button == SDL_CONTROLLER_BUTTON_A;
++    return button == SDL_CONTROLLER_BUTTON_A && s_a_held;
+ }
+ 
+ Sint16 SDL_GameControllerGetAxis(SDL_GameController *controller, int axis)
+ {
+     (void)controller;
+-    (void)axis;
+-    return 0;
++    return axis == SDL_CONTROLLER_AXIS_LEFTX ? s_left_x : 0;
+ }
+ 
+ int SDL_GameControllerRumble(SDL_GameController *controller,
+@@ -162,6 +172,45 @@
+     return atomic_exchange_explicit(&value->value, desired, memory_order_seq_cst);
+ }
+ 
++/* xbox_InputLastUsed: starts and ends with a pad connected. */
++static void check_last_used(void)
++{
++    XBOX_INPUT_STATE state;
++
++    s_keyboard = 1;
++    s_a_held = 0;
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_PAD);
++    s_key_presses++;
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_KEYBOARD);
++    s_left_x = 6000;                            /* a stick off its centre */
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_KEYBOARD);
++    s_left_x = -32768;
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_PAD);
++    s_key_presses++;                            /* while the stick is held */
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_KEYBOARD);
++    s_left_x = 0;
++    s_a_held = 1;
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_PAD);
++    s_controller.attached = 0;                  /* unplugged */
++    s_device_count = 0;
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_KEYBOARD);
++    s_a_held = 0;
++    s_device_count = 1;                         /* plugged in, not touched */
++    s_device_instance++;
++    CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_PAD);
++    s_a_held = 1;
++    s_keyboard = 0;
++}
++
+ static void *poll_controller(void *unused)
+ {
+     XBOX_INPUT_STATE state;
+@@ -198,6 +247,7 @@
+     memset(&state, 0, sizeof state);
+     CHECK(xbox_InputGetState(0, &state) == ERROR_DEVICE_NOT_CONNECTED);
+     CHECK(s_open_count == 0);
++    CHECK(xbox_InputLastUsed() == XBOX_INPUT_KEYBOARD);
+ 
+     s_device_count = 1;
+     s_device_instance = 10;
+@@ -245,6 +295,7 @@
+     SDL_UnlockJoysticks();
+     xbox_InputSetMainPump(1);
+     CHECK(xbox_InputGetState(0, &state) == ERROR_SUCCESS);
++    check_last_used();
+     CHECK(atomic_load_explicit(&s_lock_balance, memory_order_relaxed) == 0);
+ 
+     if (!s_fail)

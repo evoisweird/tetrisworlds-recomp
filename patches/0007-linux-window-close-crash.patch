@@ -1,0 +1,53 @@
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -44,6 +44,7 @@
+ #include <string.h>
+ #include <sys/resource.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ #include "video_player.h"
+ #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
+@@ -308,6 +309,21 @@
+     return e && *e && *e != '0';
+ }
+ 
++/* Closing the window leaves the audio, USB and guest threads running, and
++ * exit() goes on to run the shared libraries' destructors: SDL unloads itself
++ * while the audio thread is inside SDL_QueueAudio, which then jumps to a null
++ * pointer. So the close path stops after the atexit handlers. This one is
++ * registered before the title starts, so it runs after the title's own. */
++static int s_closing;
++
++static void close_atexit(void)
++{
++    if (!s_closing)
++        return;
++    fflush(NULL);
++    _exit(0);
++}
++
+ int xbox_HostWindowMain(int (*guest_main)(void))
+ {
+     SDL_Window *win;
+@@ -366,6 +382,7 @@
+                     FB_W, FB_H, ri.name, vsync ? "on" : "off");
+     }
+ 
++    atexit(close_atexit);
+     s_guest_done_event = SDL_RegisterEvents(2);
+     if (s_guest_done_event == (Uint32)-1) {
+         fprintf(stderr, "  [FBWIN] SDL_RegisterEvents failed; running headless\n");
+@@ -497,8 +514,10 @@
+         SDL_Quit();
+     else
+         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
+-    if (quit)
++    if (quit) {
++        s_closing = 1;
+         exit(0);
++    }
+     return s_guest_rc;
+ }
+ 

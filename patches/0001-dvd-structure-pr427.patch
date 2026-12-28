@@ -1,0 +1,287 @@
+diff --git a/docs/runtime/environment-variables.md b/docs/runtime/environment-variables.md
+index 0ea48b3e99..a0743c3eb8 100644
+--- a/docs/runtime/environment-variables.md
++++ b/docs/runtime/environment-variables.md
+@@ -78,6 +78,7 @@ Opt-ins that change how the kernel layer behaves. Each fixes a class of titles;
+ | `RECOMP_AC97_READY=1` | off | Reports the AC'97 codec ready and routes the APU aperture to the emulated APU. | `xbox_memory_layout.c`, `templates/new-game/src/main.c` |
+ | `RECOMP_DSP_ACK=va[,...]` | off | Guest addresses to acknowledge as the DSP's doorbell. | `xbox_memory_layout.c` |
+ | `RECOMP_ETH_LINK=0` | link up | `PhyGetLinkState` reports no cable. With a link and no network card model, a title that waits for DHCP at boot sits through its timeouts. | `kernel_xbox.c` |
++| `RECOMP_DVD_STRUCTURE=1` | zeroed | Answers READ DVD STRUCTURE (SCSI `0xAD`) on the DVD device the way a DVD-ROM drive does (physical format, copyright, manufacturing, format list) instead of with zeros, and answers the Xbox security-sector read (layer `0xFE`) with the fields XAPI's media check verifies: the XBE certificate's TimeDate and the SHA-1 over the sector. For a title that reads it, rejects zeros five times and quick-reboots (`[EXIT] HalReturnToFirmware routine=2`). | `kernel_bridge.c` |
+ 
+ ## Graphics: pushbuffer executor
+ 
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 2c617273e1..97b6c8b865 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -5207,6 +5207,98 @@ static void bridge_IoCreateFile(void)
+ #define XBOX_DISK_TRACKS_PER_CYL     255u
+ #define XBOX_DISK_CYLINDERS          1216u    /* ~10 GB, a retail 8 GB drive */
+ 
++/* READ DVD STRUCTURE (SCSI 0xAD) answered the way a DVD-ROM drive answers it,
++ * instead of with zeros. Off unless RECOMP_DVD_STRUCTURE=1: titles that
++ * pass their media check on zeros keep doing so, and a title that rejects
++ * zeros (five tries, then HalReturnToFirmware) gets the reply an emulated
++ * ATAPI drive gives (QEMU hw/ide/atapi.c, ide_dvd_read_structure), and the
++ * Xbox security-sector read gets a reply XAPI's check accepts.
++ * Returns the bytes written to the data buffer. */
++#define DVD_STRUCTURE_SECTORS 3820880u   /* an Xbox game partition, 2048-byte */
++
++static int bridge_dvd_structure_enabled(void)
++{
++    const char *e = getenv("RECOMP_DVD_STRUCTURE");  /* a handful of calls */
++    return e && *e == '1';
++}
++
++/* The Xbox security-sector read: READ DVD STRUCTURE format 0, layer 0xFE
++ * (CDB AD 00 FF 02 FD FF FE 00 06 64 C0), 0x664 bytes. XAPI's media check
++ * accepts the reply when
++ *   - the dword at +0x4AB is the XBE certificate's TimeDate (cert +4),
++ *   - +0x4CF holds SHA-1(uint32 0x4CB, then the 0x4CB bytes from +4),
++ *   - XcVerifyPKCS1Signature passes on +0x4E3 (it always does here).
++ * Everything else stays zero: there is no disc to describe. */
++#define DVD_SS_SIGNED_LEN 0x4CBu
++
++static uint32_t bridge_dvd_security_sector(uint32_t buf, uint32_t len)
++{
++    uint8_t ss[4 + DVD_SS_SIGNED_LEN + 20];
++    uint32_t cert = BRIDGE_MEM32(0x00010118u);        /* XBE header: certificate */
++    uint32_t n32 = DVD_SS_SIGNED_LEN, i;
++    XBOX_SHA_CONTEXT sha;
++
++    memset(ss, 0, sizeof(ss));
++    ss[0] = (uint8_t)((len - 2) >> 8);                /* length, excluding itself */
++    ss[1] = (uint8_t)(len - 2);
++    if (cert)
++        memcpy(ss + 0x4AB, (const void *)((uintptr_t)cert + 4 + g_xbox_mem_offset), 4);
++    xbox_XcSHAInit(&sha);
++    xbox_XcSHAUpdate(&sha, (const UCHAR *)&n32, 4);   /* little-endian, as on the Xbox */
++    xbox_XcSHAUpdate(&sha, ss + 4, DVD_SS_SIGNED_LEN);
++    xbox_XcSHAFinal(&sha, ss + 4 + DVD_SS_SIGNED_LEN);
++    for (i = 0; i < len; i++)
++        BRIDGE_MEM8(buf + i) = i < sizeof(ss) ? ss[i] : 0;
++    return len;
++}
++
++static uint32_t bridge_dvd_structure(uint32_t buf, uint32_t len,
++                                     uint32_t format, uint32_t layer)
++{
++    uint8_t reply[2052];
++    uint32_t n = 0, i;
++
++    if (format == 0x00 && layer == 0xFE && len >= 4 + DVD_SS_SIGNED_LEN + 20)
++        return bridge_dvd_security_sector(buf, len);
++    memset(reply, 0, sizeof(reply));
++    switch (format) {
++    case 0x00:                       /* physical format information */
++        if (layer != 0)
++            break;
++        reply[4] = 1;                /* DVD-ROM, part version 1 */
++        reply[5] = 0x0F;             /* 120 mm, rate unspecified */
++        reply[6] = 1;                /* one layer, read-only */
++        /* start sector 0; end and layer-0 end: the last sector */
++        reply[12] = reply[16] = (uint8_t)((DVD_STRUCTURE_SECTORS - 1) >> 24);
++        reply[13] = reply[17] = (uint8_t)((DVD_STRUCTURE_SECTORS - 1) >> 16);
++        reply[14] = reply[18] = (uint8_t)((DVD_STRUCTURE_SECTORS - 1) >> 8);
++        reply[15] = reply[19] = (uint8_t)(DVD_STRUCTURE_SECTORS - 1);
++        n = 2048 + 4;
++        break;
++    case 0x01:                       /* copyright: none, no region lock */
++        n = 4 + 4;
++        break;
++    case 0x04:                       /* manufacturing information: empty */
++        n = 2048 + 4;
++        break;
++    case 0xFF:                       /* the formats above, readable */
++        reply[4] = 0x00; reply[5] = 0x40; reply[6] = 0x08; reply[7] = 0x04;
++        reply[8] = 0x01; reply[9] = 0x40; reply[10] = 0x00; reply[11] = 0x08;
++        reply[12] = 0x04; reply[13] = 0x40; reply[14] = 0x08; reply[15] = 0x04;
++        n = 12 + 4;
++        break;
++    default:
++        break;                       /* zeros, as without the switch */
++    }
++    if (n) {
++        reply[0] = (uint8_t)((n - 2) >> 8);   /* length, excluding itself */
++        reply[1] = (uint8_t)(n - 2);
++    }
++    for (i = 0; i < len; i++)
++        BRIDGE_MEM8(buf + i) = i < sizeof(reply) ? reply[i] : 0;
++    return n < len ? n : len;
++}
++
+ static void bridge_NtDeviceIoControlFile(void)
+ {
+     uint32_t handle  = STACK_ARG(0);
+@@ -5294,8 +5386,25 @@ static void bridge_NtDeviceIoControlFile(void)
+             uint32_t data_len = BRIDGE_MEM32(in_va + 12);
+             uint32_t i;
+ 
+-            fprintf(stderr, "  [FILE] DVD SCSI command 0x%02X, %u bytes "
+-                            "-> zeroed\n", BRIDGE_MEM8(in_va + 28), data_len);
++            uint32_t op = BRIDGE_MEM8(in_va + 28);
++
++            if (op == 0xAD) {
++                /* CDB: [6] layer, [7] format, [8..9] allocation length */
++                uint32_t layer  = BRIDGE_MEM8(in_va + 34);
++                uint32_t format = BRIDGE_MEM8(in_va + 35);
++                int drive = bridge_dvd_structure_enabled() && data_va;
++
++                fprintf(stderr, "  [FILE] DVD READ DVD STRUCTURE format 0x%02X "
++                        "layer %u, %u bytes -> %s\n", format, layer, data_len,
++                        drive ? "drive reply (RECOMP_DVD_STRUCTURE)" : "zeroed");
++                if (drive) {
++                    bridge_dvd_structure(data_va, data_len, format, layer);
++                    data_va = 0;     /* filled: skip the zeroing below */
++                }
++            } else {
++                fprintf(stderr, "  [FILE] DVD SCSI command 0x%02X, %u bytes "
++                                "-> zeroed\n", op, data_len);
++            }
+             if (data_va)
+                 for (i = 0; i < data_len; i++)
+                     BRIDGE_MEM8(data_va + i) = 0;
+diff --git a/tests/kernel_dvd_scsi/README.md b/tests/kernel_dvd_scsi/README.md
+index 5e74edd0cb..89d3d283fd 100644
+--- a/tests/kernel_dvd_scsi/README.md
++++ b/tests/kernel_dvd_scsi/README.md
+@@ -1,8 +1,9 @@
+ # DVD SCSI pass-through
+ 
+ Windows regression using synthetic guest memory only; no game assets.
+-Sends a READ DVD STRUCTURE (0xAD) pass-through to the synthetic DVD handle and
+-checks the status is GOOD and the DataBuffer is zeroed.
++Sends READ DVD STRUCTURE (0xAD) pass-throughs to the synthetic DVD handle and
++checks the status is GOOD, the DataBuffer is zeroed by default, and with
++`RECOMP_DVD_STRUCTURE` holds a DVD-ROM drive's reply without writing past it.
+ 
+ ```powershell
+ cmake -S tests/kernel_dvd_scsi -B build/dvd-scsi -A x64
+diff --git a/tests/kernel_dvd_scsi/test_main.c b/tests/kernel_dvd_scsi/test_main.c
+index 602c8b5b5c..cc47cbea76 100644
+--- a/tests/kernel_dvd_scsi/test_main.c
++++ b/tests/kernel_dvd_scsi/test_main.c
+@@ -5,6 +5,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#ifdef _WIN32
++#define setenv(k, v, o) _putenv_s(k, v)
++#define unsetenv(k)     _putenv_s(k, "")   /* an empty value removes it */
++#endif
++
+ typedef void (*guest_fn)(void);
+ extern guest_fn recomp_lookup_kernel(uint32_t);
+ extern RECOMP_TLS uint32_t g_eax, g_esp;
+@@ -12,27 +17,23 @@ extern ptrdiff_t g_xbox_mem_offset;
+ void *recomp_lookup(ULONG a) { (void)a; abort(); }
+ void *recomp_lookup_manual(ULONG a) { (void)a; abort(); }
+ 
++static uint8_t *mem;
++
+ /* NtDeviceIoControlFile (ordinal 196) on the synthetic DVD handle, with a
+- * 44-byte SCSI_PASS_THROUGH_DIRECT whose CDB opcode is `opcode` and whose
+- * DataBuffer starts out filled with 0xCC. */
+-int main(void)
++ * 44-byte SCSI_PASS_THROUGH_DIRECT for READ DVD STRUCTURE (0xAD) of `layer`/`format`
++ * whose `len`-byte DataBuffer (and 16 bytes past it) starts out as 0xCC. 1 when the call
++ * returned STATUS_SUCCESS with ScsiStatus GOOD. */
++static int read_dvd_structure(uint32_t layer, uint32_t format, uint32_t len)
+ {
+-    uint8_t *mem = VirtualAlloc(NULL, 16 * 1024 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+     uint32_t *sp;
+-    uint32_t i;
+-    int ok = 1;
+-    if (!mem) return 10;
+-    g_xbox_mem_offset = (ptrdiff_t)mem;
+-    *(uint32_t *)(mem + 0x10000) = 0x800000C4;          /* ordinal 196 */
+-    xbox_kernel_set_thunk_address(0x10000, 1);
+-    xbox_kernel_bridge_init();
+-
+     memset(mem + 0x30000, 0, 44);
+     mem[0x30000 + 2] = 0x02;                            /* ScsiStatus: CHECK CONDITION */
+-    *(uint32_t *)(mem + 0x30000 + 12) = 64;             /* DataTransferLength */
++    *(uint32_t *)(mem + 0x30000 + 12) = len;            /* DataTransferLength */
+     *(uint32_t *)(mem + 0x30000 + 20) = 0x31000;        /* DataBuffer */
+     mem[0x30000 + 28] = 0xAD;                           /* READ DVD STRUCTURE */
+-    memset(mem + 0x31000, 0xCC, 64);
++    mem[0x30000 + 28 + 6] = (uint8_t)layer;
++    mem[0x30000 + 28 + 7] = (uint8_t)format;
++    memset(mem + 0x31000, 0xCC, len + 16);              /* and past it: no overrun */
+ 
+     sp = (uint32_t *)(mem + 0x20000);
+     memset(sp, 0, 64);
+@@ -45,13 +46,69 @@ int main(void)
+     g_esp = 0x20000;
+     recomp_lookup_kernel(*(uint32_t *)(mem + 0x10000))();
+ 
+-    if (g_eax != 0 || g_esp != 0x2002C) { fprintf(stderr, "FAIL status=%08X esp=%08X\n", g_eax, g_esp); ok = 0; }
+-    if (mem[0x30000 + 2] != 0) { puts("FAIL ScsiStatus not GOOD"); ok = 0; }
++    if (g_eax != 0 || g_esp != 0x2002C) { fprintf(stderr, "FAIL status=%08X esp=%08X\n", g_eax, g_esp); return 0; }
++    if (mem[0x30000 + 2] != 0) { puts("FAIL ScsiStatus not GOOD"); return 0; }
++    return 1;
++}
++
++int main(void)
++{
++    const uint8_t *d;
++    uint32_t i;
++    int ok = 1;
++    mem = VirtualAlloc(NULL, 16 * 1024 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    if (!mem) return 10;
++    d = mem + 0x31000;
++    g_xbox_mem_offset = (ptrdiff_t)mem;
++    *(uint32_t *)(mem + 0x10000) = 0x800000C4;          /* ordinal 196 */
++    xbox_kernel_set_thunk_address(0x10000, 1);
++    xbox_kernel_bridge_init();
++
++    /* Default: GOOD, and the DataBuffer zeroed. */
++    unsetenv("RECOMP_DVD_STRUCTURE");
++    ok &= read_dvd_structure(0, 0x00, 64);
++    for (i = 0; i < 64; i++)
++        if (d[i]) { puts("FAIL DataBuffer not zeroed"); ok = 0; break; }
++
++    setenv("RECOMP_DVD_STRUCTURE", "0", 1);                /* 0 is off too */
++    ok &= read_dvd_structure(0, 0x00, 64);
+     for (i = 0; i < 64; i++)
+-        if (mem[0x31000 + i]) { puts("FAIL DataBuffer not zeroed"); ok = 0; break; }
++        if (d[i]) { puts("FAIL =0 is not off"); ok = 0; break; }
++
++    /* RECOMP_DVD_STRUCTURE=1: a DVD-ROM drive's reply. */
++    setenv("RECOMP_DVD_STRUCTURE", "1", 1);
++    ok &= read_dvd_structure(0, 0x00, 2052);               /* physical format */
++    if (d[0] != 0x08 || d[1] != 0x02 || d[4] != 1 || d[5] != 0x0F || d[6] != 1
++        || d[8] | d[9] | d[10] | d[11]                  /* start sector 0 */
++        || d[12] != 0x00 || d[13] != 0x3A || d[14] != 0x4D || d[15] != 0x4F
++        || memcmp(d + 12, d + 16, 4)                    /* layer 0 ends there too */
++        || d[2051] != 0) { puts("FAIL physical format reply"); ok = 0; }
++    ok &= read_dvd_structure(0, 0x01, 8);                  /* copyright: none */
++    if (d[0] != 0 || d[1] != 6 || d[4] || d[5]) { puts("FAIL copyright reply"); ok = 0; }
++    ok &= read_dvd_structure(0, 0x00, 4);                  /* short buffer: no overrun */
++    if (d[0] != 0x08 || d[1] != 0x02 || d[4] != 0xCC) { puts("FAIL short buffer"); ok = 0; }
++    ok &= read_dvd_structure(0, 0x30, 16);                 /* unknown format: zeros */
++    for (i = 0; i < 16; i++)
++        if (d[i]) { puts("FAIL unknown format not zeroed"); ok = 0; break; }
++
++    /* The Xbox security-sector read: TimeDate from the XBE certificate at
++     * +0x4AB, SHA-1(uint32 0x4CB, bytes 4..0x4CF) at +0x4CF. */
++    {
++        static const uint8_t want[20] = {
++            0x06, 0x21, 0xB5, 0xB8, 0x00, 0x00, 0xA0, 0xA6, 0x41, 0x3C,
++            0x46, 0x99, 0x0D, 0x17, 0xE7, 0x82, 0x21, 0x5D, 0x04, 0x2C };
++        *(uint32_t *)(mem + 0x10118) = 0x11000;         /* certificate */
++        *(uint32_t *)(mem + 0x11004) = 0x12345678;      /* its TimeDate */
++        ok &= read_dvd_structure(0xFE, 0x00, 0x664);
++        if (*(const uint32_t *)(d + 0x4AB) != 0x12345678 || memcmp(d + 0x4CF, want, 20)
++            || d[0x4E3] != 0 || d[0x663] != 0 || d[0x664] != 0xCC) {
++            puts("FAIL security sector reply"); ok = 0;
++        }
++    }
++    unsetenv("RECOMP_DVD_STRUCTURE");
+ 
+     VirtualFree(mem, 0, MEM_RELEASE);
+     if (!ok) return 1;
+-    puts("PASS: DVD SCSI pass-through returns GOOD with a zeroed DataBuffer");
++    puts("PASS: DVD READ DVD STRUCTURE: zeroed by default, a drive's reply (and the Xbox security sector) with RECOMP_DVD_STRUCTURE");
+     return 0;
+ }
