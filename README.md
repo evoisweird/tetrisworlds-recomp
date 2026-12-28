@@ -1,25 +1,28 @@
-# Tetris Worlds, recompiled for Linux
+# Tetris Worlds Recompiled
+DISCLAMER! This was entirely made using Claude Code.
 
-The original Xbox version of *Tetris Worlds* as a native Linux program. The game's own
+The original Xbox version of Tetris Worlds as a native Linux program (Windows coming soon). The game's own
 code is translated to C ahead of time and compiled, using the
 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit. It is not an emulator.
 
-**No game files are included.** You need your own copy of the game, and everything that
-comes from it is made on your computer.
+You must provide your own XISO or extracted ISO to recompile the game. 
+
+**It must be the "Online Enabled" version of the game**
 
 ## What it adds
 
 - Drawing on the graphics card, at up to 3840x2160
 - Widescreen, including 21:9
-- Frame rate cap of 30, 60, 120, 144 or none, and an FPS counter
+- Frame rate cap of 30, 60, 120, 144 or Unlimited
+- FPS Counter
 - Keyboard play, with button icons for keyboard, Xbox and PlayStation controllers that
   follow what you are using
 - Faster loading
-- SETTINGS and QUIT on the main menu, and no Xbox Live question at the start
+- SETTINGS and QUIT on the main menu, and no "Would you like to join Xbox Live" question at the start
 
 ## Install
 
-You need a 64-bit Intel or AMD PC with OpenGL 3.3, and the North American "Online Enabled"
+You need a 64-bit PC running Linux with OpenGL 3.3, and the North American "Online Enabled"
 version of the game as a disc image (`.iso`) or a folder with its files. The installer
 checks this and says so if it cannot use your copy.
 
@@ -35,7 +38,7 @@ The installer's window needs GTK 4, libadwaita 1.6 or newer and PyGObject. It of
 install the build tools it needs if any are missing. It can also run without a window:
 `./TetrisWorldsInstaller.run --source <iso or folder> --dest <folder>`.
 
-Tested on Fedora 45 with an NVIDIA card. Other distributions are untested.
+Tested on Fedora 45 with an NVIDIA 4070 SUPER. Other distributions are untested.
 
 ## Controls
 
