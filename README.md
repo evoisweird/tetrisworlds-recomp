@@ -40,9 +40,9 @@ install the build tools it needs if any are missing. It can also run without a w
 
 Tested on Fedora 45 with an NVIDIA 4070 SUPER. Other distributions are untested.
 
-## Windows
+## Install on Windows
 
-There is no Windows installer yet. The Windows version is built on Linux, see
+Just double click the .exe and install from there. The Windows version is built on Linux, see
 [below](#building-for-windows). Tested in a Windows 11 virtual machine and in Wine; not yet on
 a Windows PC, and controllers are untested.
 
