@@ -1,19 +1,25 @@
-/* Tetris Worlds (Xbox, Online Enabled, USA) - Linux host for the recompiled game.
+/* Tetris Worlds (Xbox, Online Enabled, USA) - Linux and Windows host for the recompiled game.
  * Derived from xboxrecomp's templates/new-game (MIT).
  * Title ID 0x5451001C, XDK 5233, entry point 0x00085984. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <dlfcn.h>
-#include <execinfo.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ucontext.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <ucontext.h>
+#endif
 
 #include <xbox/xboxrecomp.h>
+#include "compat.h"
 #include "mods.h"
 #include "recomp_types.h"
 
@@ -28,6 +34,86 @@ typedef struct MCPXAPUState MCPXAPUState;
 extern MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr);
 extern MCPXAPUState *g_apu_state;
 
+static void print_guest(void)
+{
+    fprintf(stderr, "  eax=%08X ecx=%08X edx=%08X ebx=%08X esi=%08X edi=%08X esp=%08X\n",
+            g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_esp);
+    fprintf(stderr, "  recent indirect calls:");
+    for (int i = 0; i < 16; i++)
+        fprintf(stderr, " %08X", g_icall_trace[(g_icall_trace_idx + i) & 15]);
+    fprintf(stderr, "\n");
+    if (g_esp) {
+        const uint32_t *sp = (const uint32_t *)((uintptr_t)g_xbox_mem_offset + g_esp);
+        fprintf(stderr, "  guest stack:");
+        for (int i = 0; i < 32; i++)
+            fprintf(stderr, "%s%08X", i % 8 ? " " : "\n    ", sp[i]);
+        fprintf(stderr, "\n");
+    }
+}
+
+#ifdef _WIN32
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;    /* laptops: the fast card */
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+
+/* Emulated hardware registers: serviced, then the guest resumes. */
+static LONG CALLBACK register_access(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_SINGLE_STEP)
+            && xbox_VehMmioFault(ep))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* Nobody else wanted it: say where. The offset is for addr2line. */
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS *ep)
+{
+    const EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    uintptr_t base = (uintptr_t)GetModuleHandleW(NULL), fault = 0;
+    void *frames[32];
+    int i, n;
+
+    SetUnhandledExceptionFilter(NULL);
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+        fault = r->ExceptionInformation[1];
+    fprintf(stderr, "\n[CRASH] exception %08lX at exe+0x%llx, %s host %p (guest 0x%08X)\n",
+            r->ExceptionCode, (unsigned long long)((uintptr_t)r->ExceptionAddress - base),
+            fault && r->ExceptionInformation[0] ? "writing" : "reading",
+            (void *)fault, (uint32_t)(fault - (uintptr_t)g_xbox_mem_offset));
+    print_guest();
+    n = CaptureStackBackTrace(0, 32, frames, NULL);
+    fprintf(stderr, "  native stack:");
+    for (i = 0; i < n; i++)
+        fprintf(stderr, " exe+0x%llx", (unsigned long long)((uintptr_t)frames[i] - base));
+    fprintf(stderr, "\n");
+    fflush(NULL);
+    TerminateProcess(GetCurrentProcess(), 3);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void install_crash_handler(void)
+{
+    AddVectoredExceptionHandler(1, register_access);
+    SetUnhandledExceptionFilter(crash_handler);
+}
+
+/* A program with a window has no console: keep the messages in a file. */
+static void open_log(const char *game_dir)
+{
+    char path[4096 + 32], *real;
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+
+    if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN)
+        return;
+    real = realpath(game_dir, NULL);
+    if (!real)
+        return;
+    snprintf(path, sizeof path, "%s/../tetrisworlds.log", real);
+    free(real);
+    if (freopen(path, "w", stderr))
+        dup2(fileno(stderr), 1);
+}
+#else
 static void crash_handler(int sig, siginfo_t *si, void *ucv)
 {
     uintptr_t fault = (uintptr_t)si->si_addr;
@@ -49,20 +135,9 @@ static void crash_handler(int sig, siginfo_t *si, void *ucv)
     if (dladdr(pc, &info) && info.dli_sname)
         fprintf(stderr, "  in %s+0x%lx\n", info.dli_sname,
                 (unsigned long)((char *)pc - (char *)info.dli_saddr));
-    fprintf(stderr, "  eax=%08X ecx=%08X edx=%08X ebx=%08X esi=%08X edi=%08X esp=%08X\n",
-            g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_esp);
-    fprintf(stderr, "  recent indirect calls:");
-    for (int i = 0; i < 16; i++)
-        fprintf(stderr, " %08X", g_icall_trace[(g_icall_trace_idx + i) & 15]);
-    fprintf(stderr, "\n  native stack:\n");
+    print_guest();
+    fprintf(stderr, "  native stack:\n");
     backtrace_symbols_fd(frames, backtrace(frames, 32), STDERR_FILENO);
-    if (g_esp) {
-        const uint32_t *sp = (const uint32_t *)((uintptr_t)g_xbox_mem_offset + g_esp);
-        fprintf(stderr, "  guest stack:");
-        for (int i = 0; i < 32; i++)
-            fprintf(stderr, "%s%08X", i % 8 ? " " : "\n    ", sp[i]);
-        fprintf(stderr, "\n");
-    }
     raise(sig);
 }
 
@@ -79,6 +154,8 @@ static void install_crash_handler(void)
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
 }
+
+#endif
 
 static void *read_file(const char *path, size_t *size)
 {
@@ -159,6 +236,16 @@ int main(int argc, char **argv)
     void *xbe;
 
     if (argc > 1) s_game_dir = argv[1];
+#ifdef _WIN32
+    if (argc < 2) {                     /* double-clicked: game/ is beside the program */
+        wchar_t exe[4096], *slash;
+        if (GetModuleFileNameW(NULL, exe, 4096) && (slash = wcsrchr(exe, L'\\'))) {
+            *slash = 0;
+            SetCurrentDirectoryW(exe);
+        }
+    }
+    open_log(s_game_dir);
+#endif
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     install_crash_handler();
@@ -168,6 +255,10 @@ int main(int argc, char **argv)
     snprintf(path, sizeof path, "%s/default.xbe", s_game_dir);
     xbe = read_file(path, &size);
     if (!xbe) {
+#ifdef _WIN32
+        MessageBoxW(NULL, L"The game's files were not found. The \"game\" folder must be beside "
+                    L"tetrisworlds.exe.", L"Tetris Worlds", MB_ICONERROR);
+#endif
         fprintf(stderr, "Cannot read %s\nusage: %s [game directory]\n", path, argv[0]);
         return 1;
     }

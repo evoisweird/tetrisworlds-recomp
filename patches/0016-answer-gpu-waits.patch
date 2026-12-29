@@ -1,0 +1,103 @@
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -2997,6 +2997,23 @@
+     InterlockedExchange(tick_busy, 0);
+ }
+ 
++/* The guest has written its ack to PCRTC_INTR_0 and is about to spin on
++ * PMC_INTR_0: clear both here, as the write itself does on hardware. Left to
++ * the vblank-ack thread, the spin lasts until that thread gets a CPU, which on
++ * a machine with two is a good part of every vblank. The thread then finds the
++ * bit down and stops watching. For a project whose guest code calls it. */
++void xbox_VblankAckNow(void)
++{
++    if (g_vbl_tick_busy) {      /* that bit may be the next vblank, not the ack */
++        SwitchToThread();
++        return;
++    }
++    InterlockedAnd((volatile LONG *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0),
++                   (LONG)~NV2A_PCRTC_INTR_VBLANK);
++    InterlockedAnd((volatile LONG *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0),
++                   (LONG)~NV2A_PMC_INTR_PCRTC);
++}
++
+ /* Under an INIT_ONCE: on the ungated path a holder-run vblank and the timer
+  * thread's can arm the first one together, and each would make an event and
+  * a thread. FALSE leaves it to the next vblank to try again. */
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1962,6 +1962,39 @@
+     return cpus > 0 && cpus <= NV2A_ACK_FEW_CPUS ? NV2A_ACK_REST_US : 0;
+ }
+ 
++/* The pause ends early when the title kicks off work through
++ * xbox_Nv2aFlushNow: a timed sleep of 50 us takes 0.5 ms on Windows, and 2 ms
++ * or more in a busy virtual machine. */
++static volatile LONG g_nv2a_ack_resting;
++static HANDLE g_nv2a_ack_wake;
++
++/* The last DMA_PUT the ack thread has dealt with. */
++static volatile uint32_t g_nv2a_put_done;
++
++/* One turn of the guest's loop that waits for PFB's flush bit to clear before
++ * it moves DMA_PUT. With nothing outstanding the bit is cleared here, as the
++ * hardware nearly does by itself. With a segment still to be picked up the wait
++ * matters: the ack thread sees DMA_PUT, not every value it had, and two moves
++ * in one pass can hide a wrap of the ring. Then the ack thread is woken and
++ * given the CPU rather than spun against. Not for a title that relies on
++ * RECOMP_FLIP_PACING, which holds the flush back. For a project whose guest
++ * code calls it. */
++void xbox_Nv2aFlushNow(void)
++{
++    if (!g_nv2a_memory)
++        return;
++    if (*(volatile uint32_t *)((char *)g_nv2a_memory + NV2A_USER_DMA_PUT) == g_nv2a_put_done) {
++        InterlockedAnd((volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PFB_FLUSH),
++                       (LONG)~NV2A_ACK[0].busy_mask);
++        if (g_nv2a_ack_resting && g_nv2a_ack_wake)
++            SetEvent(g_nv2a_ack_wake);
++        return;
++    }
++    if (g_nv2a_ack_resting && g_nv2a_ack_wake)
++        SetEvent(g_nv2a_ack_wake);
++    SwitchToThread();
++}
++
+ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+ {
+     volatile uint32_t *regs = (volatile uint32_t *)param;
+@@ -1970,6 +2003,8 @@
+     uint32_t seen_put = 0;
+ 
+     if (rest_us)
++        g_nv2a_ack_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
++    if (rest_us)
+         fprintf(stderr, "  [NV2A] few CPUs: the ack thread pauses %ld us when idle\n", rest_us);
+     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
+@@ -2126,6 +2161,7 @@
+                     get_written = put;
+                 }
+                 last_put = put; last_put_ms = now_ms;
++                g_nv2a_put_done = put;
+                 /* GET as well as PUT. A title that stops submitting has either
+                  * finished or is spinning on the GPU catching up, and only GET
+                  * tells those apart -- D3D waits for GET to reach PUT before it
+@@ -2178,6 +2214,15 @@
+             if (asked)
+                 asked_ns = now_ns;
+             if (now_ns - asked_ns > NV2A_ACK_BUSY_NS) {
++#ifdef _WIN32
++                if (g_nv2a_ack_wake) {
++                    InterlockedExchange(&g_nv2a_ack_resting, 1);
++                    if (WaitForSingleObject(g_nv2a_ack_wake, 1) == WAIT_OBJECT_0)
++                        asked_ns = xbox_HostNowNs();
++                    InterlockedExchange(&g_nv2a_ack_resting, 0);
++                    continue;
++                }
++#endif
+                 xbox_HostSleepNs((uint64_t)rest_us * 1000u);
+                 continue;
+             }

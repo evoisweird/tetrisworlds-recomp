@@ -20,8 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
+#include "compat.h"
+#include "platform/host_time.h"
 #include "recomp_types.h"
 #include "recomp_funcs.h"
 #include "video_player.h"
@@ -223,10 +224,10 @@ static void apply(int i)
 
 void mods_frame(int loading)
 {
-    static struct timespec next;
+    static uint64_t next;               /* when the next frame may start, ns */
     static uint32_t last_swaps;
     uint32_t swaps, device = MEM32(D3D_DEVICE);
-    struct timespec now;
+    uint64_t now;
     int i, v, dirty = 0;
 
     /* That screen asks whether to sign in to Xbox Live. Go where NO leads. */
@@ -251,7 +252,7 @@ void mods_frame(int loading)
 
     /* The game itself waits for nothing, and draws hundreds a second. */
     if (loading) {
-        next.tv_sec = 0;
+        next = 0;
         return;
     }
     /* The game comes through here several times for each frame it draws. */
@@ -259,18 +260,16 @@ void mods_frame(int loading)
     if (swaps == last_swaps)
         return;
     last_swaps = swaps;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (next.tv_sec) {
+    now = xbox_HostNowNs();
+    if (next) {
         int rate = s_rates[s_set[FRAMERATE].value];
-        next.tv_nsec += rate ? 1000000000 / rate : SHORTEST_FRAME;
-        if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
+        next += rate ? 1000000000 / rate : SHORTEST_FRAME;
     }
-    if (now.tv_sec > next.tv_sec
-            || (now.tv_sec == next.tv_sec && now.tv_nsec > next.tv_nsec))
+    if (now > next)
         next = now;                    /* first frame, or behind: no catching up */
     else
-        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR)
-            ;
+        for (; now < next; now = xbox_HostNowNs())
+            xbox_HostSleepNs(next - now);
 }
 
 /* ── Widescreen ────────────────────────────────────────────── */

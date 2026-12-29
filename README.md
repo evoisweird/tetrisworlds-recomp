@@ -1,7 +1,7 @@
 # Tetris Worlds Recompiled
 DISCLAMER! This was entirely made using Claude Code.
 
-The original Xbox version of Tetris Worlds as a native **Linux** program. The game's own
+The original Xbox version of Tetris Worlds as a native **Linux** and **Windows** program. The game's own
 code is translated to C ahead of time and compiled, using the
 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit. It is not an emulator.
 
@@ -20,7 +20,7 @@ You must provide your own XISO or extracted ISO to recompile the game.
 - Faster loading
 - SETTINGS and QUIT on the main menu, and no "Would you like to join Xbox Live" question at the start
 
-## Install
+## Install on Linux
 
 You need a 64-bit PC running Linux with OpenGL 3.3, and the North American "Online Enabled"
 version of the game as a disc image (`.iso`) or a folder with its files. The installer
@@ -39,6 +39,12 @@ install the build tools it needs if any are missing. It can also run without a w
 `./TetrisWorldsInstaller.run --source <iso or folder> --dest <folder>`.
 
 Tested on Fedora 45 with an NVIDIA 4070 SUPER. Other distributions are untested.
+
+## Windows
+
+There is no Windows installer yet. The Windows version is built on Linux, see
+[below](#building-for-windows). Tested in a Windows 11 virtual machine and in Wine; not yet on
+a Windows PC, and controllers are untested.
 
 ## Controls
 
@@ -74,6 +80,25 @@ python3 tools/make_icons.py
 python3 tools/make_mods.py
 build/tetrisworlds
 ```
+
+### Building for Windows
+
+This cross-compiles on Linux. First follow the steps above. Also needed is MinGW-w64 with SDL2;
+on Fedora: `sudo dnf install mingw64-gcc mingw64-sdl2-compat`. Then:
+
+```
+cmake -B build-win -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE=$PWD/xboxrecomp/cmake/mingw-w64-x86_64.cmake \
+    -DMINGW_SYSROOT=/usr/x86_64-w64-mingw32/sys-root/mingw
+ninja -C build-win
+tools/make_windows_folder.sh dist/TetrisWorlds-Windows
+```
+
+Copy the folder to a PC with 64-bit Windows 10 or 11 and open `tetrisworlds.exe`. The folder
+contains your copy of the game, so keep it to yourself. Settings and saves are kept in it, and
+messages go to `tetrisworlds.log`.
+
+### Files
 
 `installer/make_installer.sh` packs the installer into `dist/`. The files in `installer/`
 do not run on their own.

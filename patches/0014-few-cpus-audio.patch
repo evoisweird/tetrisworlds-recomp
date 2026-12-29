@@ -1,0 +1,94 @@
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index e54497f..8d2ae82 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -1323,6 +1323,11 @@ static void *mcpx_apu_frame_thread(void *arg)
+     if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) != 0)
+         fprintf(stderr, "[APU] frame thread: user-interactive QoS refused;"
+                         " pace waits may run late\n");
++#endif
++#if defined(_WIN32)
++    /* It needs little time but needs it promptly: with every CPU busy (a
++     * two-CPU virtual machine) the device queue ran dry at normal priority. */
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+ #endif
+     ApuFrameGap gap = { 0 };
+     qemu_mutex_lock(&d->lock);
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index e513d77..8e06ff6 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1931,9 +1931,46 @@ int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
+ #endif
+ 
++/* How long the ack thread keeps looking without a pause after the title last
++ * asked it something, and how long each pause is then. Without pauses it takes
++ * a whole CPU, and on a PC or virtual machine with two of them the APU thread
++ * was starved: the audio device ran dry several times a second. What the title
++ * waits for comes in bursts, so the first answer of a burst can be one pause
++ * late and the rest are not. With CPUs to spare it still never pauses: there
++ * the pauses only cost frame rate (a tenth, uncapped, under Wine).
++ * RECOMP_NV2A_ACK_REST_US sets the pause on any machine; 0 is none. */
++#define NV2A_ACK_BUSY_NS 300000u
++#define NV2A_ACK_REST_US 50
++#define NV2A_ACK_FEW_CPUS 4
++
++static long nv2a_ack_rest_us(void)
++{
++    const char *e = getenv("RECOMP_NV2A_ACK_REST_US");
++    long cpus, us;
++
++    if (e && *e && (us = atol(e)) >= 0 && us <= 2000)
++        return us;
++#ifdef _WIN32
++    {
++        SYSTEM_INFO si;
++        GetSystemInfo(&si);
++        cpus = (long)si.dwNumberOfProcessors;
++    }
++#else
++    cpus = sysconf(_SC_NPROCESSORS_ONLN);
++#endif
++    return cpus > 0 && cpus <= NV2A_ACK_FEW_CPUS ? NV2A_ACK_REST_US : 0;
++}
++
+ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+ {
+     volatile uint32_t *regs = (volatile uint32_t *)param;
++    long rest_us = nv2a_ack_rest_us();
++    uint64_t asked_ns = xbox_HostNowNs();
++    uint32_t seen_put = 0;
++
++    if (rest_us)
++        fprintf(stderr, "  [NV2A] few CPUs: the ack thread pauses %ld us when idle\n", rest_us);
+     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
+          * nothing, leaves DMA_GET where it is and acknowledges no PFB flush,
+@@ -1948,6 +1985,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+          * flips paces only the last. */
+         extern int nv2a_pb_exec_flip_poll(void);
+         int flip_held = nv2a_pb_exec_flip_poll();
++        int asked = (*(volatile uint32_t *)((char *)regs + NV2A_ACK_PFB_FLUSH)
++                     & NV2A_ACK[0].busy_mask) != 0
++                 || *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT) != seen_put;
++        seen_put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
+         nv2a_ack_busy_bits(flip_held);
+         for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
+             volatile uint32_t *r =
+@@ -2132,6 +2173,15 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                                + g_memory_offset) = GetTickCount();
+ 
++        if (rest_us) {
++            uint64_t now_ns = xbox_HostNowNs();
++            if (asked)
++                asked_ns = now_ns;
++            if (now_ns - asked_ns > NV2A_ACK_BUSY_NS) {
++                xbox_HostSleepNs((uint64_t)rest_us * 1000u);
++                continue;
++            }
++        }
+         Sleep(0);  /* yield; the waiter is spinning on another core */
+     }
+     return 0;

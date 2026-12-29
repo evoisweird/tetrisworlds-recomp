@@ -1,0 +1,328 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6138405..7077bf5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -24,6 +24,18 @@ add_compile_definitions(
+ 
+ # Option to build examples
+ 
++# Windows has a window (GDI, D3D11) and input (XInput) of its own. With this it
++# uses the POSIX hosts' instead: the SDL2 window, its OpenGL renderer
++# (RECOMP_GPU) and SDL2's controllers, so a project looks the same on both.
++# MinGW only: those sources use pthreads and GCC's atomics.
++option(XBOXRECOMP_SDL_WINDOW "On Windows, use the SDL2 window, renderer and input" OFF)
++if(WIN32 AND XBOXRECOMP_SDL_WINDOW)
++    if(NOT MINGW)
++        message(FATAL_ERROR "XBOXRECOMP_SDL_WINDOW needs MinGW-w64")
++    endif()
++    add_compile_definitions(XBOXRECOMP_SDL_WINDOW)
++endif()
++
+ # ── Runtime Libraries ─────────────────────────────────────────
+ 
+ # Platform: Win32/NT type vocabulary + POSIX implementation of generic
+@@ -82,7 +94,7 @@ list(APPEND XBOXRECOMP_LIBS
+     xbox_video
+ )
+ add_library(xboxrecomp INTERFACE)
+-if(UNIX AND NOT APPLE)
++if((UNIX AND NOT APPLE) OR MINGW)
+     # The archives call each other both ways (the APU reaches the kernel's
+     # memory map, the kernel raises the APU's interrupt). GNU ld scans each
+     # archive once, so it needs the group; MSVC and ld64 rescan on their own.
+@@ -92,6 +104,10 @@ else()
+     target_link_libraries(xboxrecomp INTERFACE ${XBOXRECOMP_LIBS})
+ endif()
+ 
++if(WIN32 AND XBOXRECOMP_SDL_WINDOW)
++    target_compile_definitions(xboxrecomp INTERFACE XBOXRECOMP_SDL_WINDOW)
++endif()
++
+ # ── C regression tests ────────────────────────────────────────
+ #
+ # The tests under tests/ are self-contained CMake projects that can also be
+diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
+index ae6228d..4739747 100644
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -12,7 +12,11 @@ target_include_directories(xbox_input PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+ add_subdirectory(mapping)
+ target_link_libraries(xbox_input PUBLIC xbox_input_map)
+ 
+-if(WIN32)
++if(WIN32 AND XBOXRECOMP_SDL_WINDOW)
++    find_package(SDL2 REQUIRED)
++    target_sources(xbox_input PRIVATE keyboard_sdl.c)
++    target_link_libraries(xbox_input PUBLIC platform SDL2::SDL2)
++elseif(WIN32)
+     # Mouse+keyboard pad (RECOMP_MKB) reads Win32 raw input.
+     target_sources(xbox_input PRIVATE mkb_input.c)
+     # mingw-w64's libxinput.a imports XINPUT1_3.dll, the DirectX June 2010
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+index 7d8d215..b1320c6 100644
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -7,7 +7,7 @@
+  * (digital face buttons, trigger axes).
+  *
+  *   _WIN32 -> Windows XInput
+- *   POSIX  -> SDL2 GameController
++ *   POSIX  -> SDL2 GameController (on Windows too with XBOXRECOMP_SDL_WINDOW)
+  */
+ 
+ #include "xinput_xbox.h"
+@@ -49,7 +49,7 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
+ }
+ 
+ /* ======================================================================== */
+-#if defined(_WIN32)
++#if defined(_WIN32) && !defined(XBOXRECOMP_SDL_WINDOW)
+ /* ====================  XInput backend  ================================== */
+ /* ======================================================================== */
+ 
+@@ -171,7 +171,7 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+ }
+ 
+ /* ======================================================================== */
+-#else /* !_WIN32 */
++#else /* !_WIN32, or XBOXRECOMP_SDL_WINDOW */
+ /* ====================  SDL2 GameController backend  ===================== */
+ /* ======================================================================== */
+ 
+diff --git a/src/input/xinput_xbox.h b/src/input/xinput_xbox.h
+index ab1c795..f46474f 100644
+--- a/src/input/xinput_xbox.h
++++ b/src/input/xinput_xbox.h
+@@ -109,7 +109,7 @@ BOOL xbox_InputIsConnected(DWORD dwPort);
+  */
+ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps);
+ 
+-#if !defined(_WIN32)
++#if !defined(_WIN32) || defined(XBOXRECOMP_SDL_WINDOW)
+ /* The POSIX SDL presenter owns event pumping while its main-thread window is
+  * active, and keeps SDL alive at shutdown while controller handles are open. */
+ void xbox_InputSetMainPump(int on);
+diff --git a/src/video/CMakeLists.txt b/src/video/CMakeLists.txt
+index 67866a3..6a85342 100644
+--- a/src/video/CMakeLists.txt
++++ b/src/video/CMakeLists.txt
+@@ -14,7 +14,13 @@ target_link_libraries(xbox_video PUBLIC xbox_input xbox_nv2a)
+ if(TARGET xbox_d3d8)
+     target_link_libraries(xbox_video PUBLIC xbox_d3d8)
+ endif()
+-if(WIN32)
++if(WIN32 AND XBOXRECOMP_SDL_WINDOW)
++    find_package(SDL2 REQUIRED)
++    find_package(Threads REQUIRED)
++    target_sources(xbox_video PRIVATE fb_present_sdl.c nv2a_gl.c)
++    target_link_libraries(xbox_video PUBLIC SDL2::SDL2 Threads::Threads
++                          mfplat mfreadwrite mfuuid mf ole32)
++elseif(WIN32)
+     # gpu_present.c: the framebuffer window's D3D11 presenter.
+     target_sources(xbox_video PRIVATE gpu_present.c)
+     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
+diff --git a/src/video/fb_present.c b/src/video/fb_present.c
+index cee70c0..6d972d2 100644
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -24,7 +24,7 @@
+  */
+ #include <stdint.h>
+ 
+-#if defined(_WIN32)
++#if defined(_WIN32) && !defined(XBOXRECOMP_SDL_WINDOW)
+ #include <windows.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+index 1e481d2..5813281 100644
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -42,8 +42,9 @@
+  * back to the CPU.
+  * A project can change these while running with xbox_HostWindowConfigure().
+  */
+-#if !defined(_WIN32)
++#if !defined(_WIN32) || defined(XBOXRECOMP_SDL_WINDOW)
+ 
++#define SDL_MAIN_HANDLED          /* main() is the project's, on Windows too */
+ #include <SDL.h>
+ #include <pthread.h>
+ #include <sched.h>
+@@ -51,9 +52,13 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#include <sys/resource.h>
+ #include <time.h>
+ #include <unistd.h>
++#if defined(_WIN32)
++#include <windows.h>
++#else
++#include <sys/resource.h>
++#endif
+ 
+ #include "video_player.h"
+ #include "nv2a_gl.h"
+@@ -147,9 +152,15 @@ static void publish(uint32_t bpp, uint32_t w)
+ }
+ 
+ /* The surface's format, as the executor knows it (nv2a_pb_exec.c). Weak: a
+- * program without the executor has only the pitch to go by. */
+-extern uint32_t g_xbox_window_bpp __attribute__((weak));
+-extern uint32_t g_xbox_window_width __attribute__((weak));
++ * program without the executor has only the pitch to go by. (PE has no weak
++ * references worth the name, and a program there always has the executor.) */
++#if defined(_WIN32)
++#define FBWIN_WEAK
++#else
++#define FBWIN_WEAK __attribute__((weak))
++#endif
++extern uint32_t g_xbox_window_bpp FBWIN_WEAK;
++extern uint32_t g_xbox_window_width FBWIN_WEAK;
+ 
+ /* Bytes per pixel of a surface, and in *sx how many of its pixels make one
+  * displayed pixel: 2 for an anti-aliased surface, twice as wide. */
+@@ -297,15 +308,19 @@ static int start_guest(void)
+ {
+     pthread_attr_t attr;
+     pthread_t th;
+-    struct rlimit rl;
+     size_t stack = 64u << 20;
+     int rc;
+ 
+     /* At least the main thread's stack (8 MB by default), and generously
+      * more: lifted code recurses on the native stack. */
+-    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
+-            && rl.rlim_cur > stack)
+-        stack = (size_t)rl.rlim_cur;
++#if !defined(_WIN32)
++    {
++        struct rlimit rl;
++        if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
++                && rl.rlim_cur > stack)
++            stack = (size_t)rl.rlim_cur;
++    }
++#endif
+ 
+     pthread_attr_init(&attr);
+     pthread_attr_setstacksize(&attr, stack);
+@@ -343,12 +358,21 @@ static int env_on(const char *name)
+  * registered before the title starts, so it runs after the title's own. */
+ static int s_closing, s_exit_code;
+ 
+-static void close_atexit(void)
++static void stop_now(int code)
+ {
+-    if (!s_closing)
+-        return;
+     fflush(NULL);
+-    _exit(s_exit_code);
++#if defined(_WIN32)
++    /* _exit still runs every DLL's detach code there, with the other threads
++     * already gone and whatever locks they held never let go. */
++    TerminateProcess(GetCurrentProcess(), (UINT)code);
++#endif
++    _exit(code);
++}
++
++static void close_atexit(void)
++{
++    if (s_closing)
++        stop_now(s_exit_code);
+ }
+ 
+ /* What xbox_HostWindowConfigure asked for, -1 for no change. Written on any
+@@ -373,8 +397,7 @@ void xbox_HostWindowClose(void)
+     SDL_Event ev;
+ 
+     if (!s_running) {              /* no window: nothing to wind down */
+-        fflush(NULL);
+-        _exit(0);
++        stop_now(0);
+     }
+     memset(&ev, 0, sizeof ev);
+     ev.type = SDL_QUIT;
+@@ -535,6 +558,11 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+      * into an SDL_QUIT that a headless run never reads. Set before the
+      * headless return: audio and input start SDL subsystems there too. */
+     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
++    SDL_SetMainReady();
++#if defined(_WIN32)
++    /* Pixels, not points: a 150% desktop must not blow the picture up. */
++    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
++#endif
+     if (!env_on("RECOMP_FB_WINDOW") || env_on("RECOMP_HEADLESS"))
+         return guest_main();
+ 
+@@ -812,4 +840,4 @@ title:
+     return s_guest_rc;
+ }
+ 
+-#endif /* !_WIN32 */
++#endif /* !_WIN32 || XBOXRECOMP_SDL_WINDOW */
+diff --git a/src/video/nv2a_gl.c b/src/video/nv2a_gl.c
+index d32e885..4e67e77 100644
+--- a/src/video/nv2a_gl.c
++++ b/src/video/nv2a_gl.c
+@@ -25,7 +25,7 @@
+  * tests, bump and dot-product texture modes. Such a title should run without
+  * RECOMP_GPU.
+  */
+-#if !defined(_WIN32)
++#if !defined(_WIN32) || defined(XBOXRECOMP_SDL_WINDOW)
+ 
+ #include "nv2a_gl.h"
+ #include "video_player.h"
+diff --git a/src/video/video_player.c b/src/video/video_player.c
+index 18d2633..d5a00e1 100644
+--- a/src/video/video_player.c
++++ b/src/video/video_player.c
+@@ -34,6 +34,34 @@
+ #include "d3d/d3d8_xbox.h"
+ #include "d3d/d3d8_internal.h"
+ 
++#if defined(XBOXRECOMP_SDL_WINDOW)
++/* Looked up when a video is first played: Windows N editions come without Media
++ * Foundation, and a program that imports it does not even start there. */
++static FARPROC mf_function(const wchar_t *dll, const char *name)
++{
++    HMODULE m = LoadLibraryExW(dll, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++    return m ? GetProcAddress(m, name) : NULL;
++}
++#define MF_CALL(dll, name, params, args)                                      \
++    static HRESULT WINAPI late_##name params                                  \
++    {                                                                         \
++        HRESULT (WINAPI *f) params =                                          \
++            (HRESULT (WINAPI *) params)(void *)mf_function(dll, #name);       \
++        return f ? f args : E_NOTIMPL;                                        \
++    }
++MF_CALL(L"mfplat.dll", MFStartup, (ULONG v, DWORD flags), (v, flags))
++MF_CALL(L"mfplat.dll", MFShutdown, (void), ())
++MF_CALL(L"mfplat.dll", MFCreateAttributes, (IMFAttributes **a, UINT32 n), (a, n))
++MF_CALL(L"mfplat.dll", MFCreateMediaType, (IMFMediaType **t), (t))
++MF_CALL(L"mfreadwrite.dll", MFCreateSourceReaderFromURL,
++        (LPCWSTR url, IMFAttributes *a, IMFSourceReader **r), (url, a, r))
++#define MFStartup late_MFStartup
++#define MFShutdown late_MFShutdown
++#define MFCreateAttributes late_MFCreateAttributes
++#define MFCreateMediaType late_MFCreateMediaType
++#define MFCreateSourceReaderFromURL late_MFCreateSourceReaderFromURL
++#endif
++
+ /* ================================================================
+  * Media Foundation video decoder state
+  * ================================================================ */
+diff --git a/src/video/video_player.h b/src/video/video_player.h
+index 871b0b5..a1563a6 100644
+--- a/src/video/video_player.h
++++ b/src/video/video_player.h
+@@ -68,7 +68,7 @@ int  xbox_FramebufferDumpBmp(const char *path);
+ void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars);
+ void xbox_FramebufferWindowFrameStats(uint32_t draws);
+ 
+-#if !defined(_WIN32)
++#if !defined(_WIN32) || defined(XBOXRECOMP_SDL_WINDOW)
+ /* POSIX hosts: the framebuffer window needs the process main thread (AppKit
+  * on macOS), so a title that wants it calls this from main() with its boot
+  * sequence. With RECOMP_FB_WINDOW set it opens the window, runs guest_main on
