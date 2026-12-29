@@ -24,7 +24,8 @@ XBOX, PLAYSTATION, KEYBOARD = range(3)      # as in src/icons.c
 SS = 4                                      # drawn this much larger, then reduced
 FONTS = ["/usr/share/fonts/open-sans/OpenSans-Bold.ttf",
          "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
-         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf"]
+         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf",
+         "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf"]
 
 GREEN, RED, BLUE, PINK = (70, 214, 150), (255, 84, 84), (130, 172, 255), (240, 140, 210)
 SYMBOLS = {"cross": BLUE, "circle": RED, "square": PINK, "triangle": GREEN}

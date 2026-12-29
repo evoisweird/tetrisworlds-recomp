@@ -65,8 +65,15 @@ target_include_directories(tetrisworlds PRIVATE src src/recomp src/recomp/gen
 find_package(Threads REQUIRED)
 target_link_libraries(tetrisworlds PRIVATE xboxrecomp Threads::Threads ${CMAKE_DL_LIBS} m)
 if(WIN32)
-    enable_language(RC)
-    target_sources(tetrisworlds PRIVATE src/windows/tetrisworlds.rc)
+    # The installer brings the icon compiled: windres fails in folders with a
+    # space or other letters in their names.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/windows/tetrisworlds.o")
+        target_sources(tetrisworlds PRIVATE src/windows/tetrisworlds.o)
+        set_source_files_properties(src/windows/tetrisworlds.o PROPERTIES EXTERNAL_OBJECT ON)
+    else()
+        enable_language(RC)
+        target_sources(tetrisworlds PRIVATE src/windows/tetrisworlds.rc)
+    endif()
     target_link_options(tetrisworlds PRIVATE -mwindows -static-libgcc)
 endif()
 # Exported symbols let the crash handler name guest functions with dladdr.

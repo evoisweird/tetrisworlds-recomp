@@ -46,6 +46,13 @@ Just double click the .exe and install from there. The Windows version is built 
 [below](#building-for-windows). Tested in a Windows 11 virtual machine and in Wine; not yet on
 a Windows PC, and controllers are untested.
 
+You need 64-bit Windows 10 or 11, a graphics card with OpenGL 3.3, and the same version of the
+game as above. The installer brings everything it needs, does not ask for administrator rights,
+and takes a few minutes and about 600 MB. Windows may warn that it does not know the publisher,
+since the installer is not signed: choose "More info", then "Run anyway".
+
+To remove the game, use Windows' Settings, under Apps. Saves and settings stay in its folder.
+
 ## Controls
 
 | Keyboard | Controller |
@@ -100,8 +107,10 @@ messages go to `tetrisworlds.log`.
 
 ### Files
 
-`installer/make_installer.sh` packs the installer into `dist/`. The files in `installer/`
-do not run on their own.
+`installer/make_installer.sh` packs the Linux installer into `dist/`, and
+`installer/make_windows_installer.sh` the Windows one, together with the compiler
+([w64devkit](https://github.com/skeeto/w64devkit)) and Python it downloads for it. The files in
+`installer/` do not run on their own.
 
 | | |
 |---|---|
