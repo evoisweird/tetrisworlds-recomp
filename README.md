@@ -1,7 +1,7 @@
 # Tetris Worlds Recompiled
 DISCLAMER! This was entirely made using Claude Code.
 
-The original Xbox version of Tetris Worlds as a native Linux program (Windows coming soon). The game's own
+The original Xbox version of Tetris Worlds as a native **Linux** program. The game's own
 code is translated to C ahead of time and compiled, using the
 [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit. It is not an emulator.
 
